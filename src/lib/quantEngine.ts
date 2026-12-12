@@ -157,6 +157,105 @@ export function detectBreakoutImpulse(candles: Candle[]): BreakoutImpulseSignal 
   };
 }
 
+export interface HarmonicDTargetResolution {
+  takeProfit: number;
+  usedHarmonicD: boolean;
+  harmonicName: string | null;
+  rawDPrice: number | null;
+  targetPct: number;
+}
+
+/**
+ * Safely aligns Take-Profit to the Harmonic XABCD Point-D leg completion target
+ * (especially effective on 1m & 5m timeframes), with strict direction, fee-viability,
+ * risk-reward, and max-distance guardrails so it falls back cleanly without breaking anything.
+ */
+export function resolveHarmonicDTarget(params: {
+  side: 'LONG' | 'SHORT';
+  entryPrice: number;
+  stopLoss: number;
+  fallbackTp: number;
+  harmonic?: HarmonicXABCD | null;
+  interval: Timeframe;
+  mode: MarketMode;
+  atrPct?: number;
+}): HarmonicDTargetResolution {
+  const { side, entryPrice, stopLoss, fallbackTp, harmonic, interval, mode, atrPct = 0.6 } = params;
+  const fallbackPct =
+    entryPrice > 0 ? Math.abs((fallbackTp - entryPrice) / entryPrice) * 100 : 0;
+
+  if (!harmonic || !Number.isFinite(entryPrice) || entryPrice <= 0) {
+    return {
+      takeProfit: fallbackTp,
+      usedHarmonicD: false,
+      harmonicName: null,
+      rawDPrice: null,
+      targetPct: Number(fallbackPct.toFixed(2)),
+    };
+  }
+
+  const rawD = harmonic.points.D.price;
+  if (!Number.isFinite(rawD) || rawD <= 0) {
+    return {
+      takeProfit: fallbackTp,
+      usedHarmonicD: false,
+      harmonicName: null,
+      rawDPrice: null,
+      targetPct: Number(fallbackPct.toFixed(2)),
+    };
+  }
+
+  const wantLong = side === 'LONG';
+  const dirAligned = wantLong ? rawD > entryPrice : rawD < entryPrice;
+  if (!dirAligned) {
+    return {
+      takeProfit: fallbackTp,
+      usedHarmonicD: false,
+      harmonicName: null,
+      rawDPrice: rawD,
+      targetPct: Number(fallbackPct.toFixed(2)),
+    };
+  }
+
+  // Front-run the exact D reversal tip by 4% of remaining C->D travel so exchange TP fills cleanly inside PRZ
+  const snappedD = entryPrice + (rawD - entryPrice) * 0.96;
+  const distPct = Math.abs(snappedD - entryPrice) / entryPrice;
+
+  // Guard 1: Clear minimum fee-viable profit edge (~3x round-trip exchange fee)
+  const minTpPct = mode === 'FUTURES' ? 0.0036 : 0.0065;
+  // Guard 2: Realistic timeframe ceiling so huge X-A legs never set unreachable targets
+  const maxTpPct =
+    interval === '1m'
+      ? Math.max(0.015, (atrPct / 100) * 4.8)
+      : interval === '5m'
+        ? Math.max(0.025, (atrPct / 100) * 5.2)
+        : Math.max(0.04, (atrPct / 100) * 5.5);
+
+  // Guard 3: Minimum Risk-Reward discipline against stopLoss
+  const slDist = Math.abs(entryPrice - stopLoss);
+  const dDist = Math.abs(snappedD - entryPrice);
+  const minRr = interval === '1m' || interval === '5m' ? 0.8 : 0.95;
+  const rrOk = slDist <= 0 || dDist >= slDist * minRr;
+
+  if (distPct >= minTpPct && distPct <= maxTpPct && rrOk) {
+    return {
+      takeProfit: Number(snappedD.toPrecision(8)),
+      usedHarmonicD: true,
+      harmonicName: harmonic.name,
+      rawDPrice: rawD,
+      targetPct: Number((distPct * 100).toFixed(2)),
+    };
+  }
+
+  return {
+    takeProfit: fallbackTp,
+    usedHarmonicD: false,
+    harmonicName: null,
+    rawDPrice: rawD,
+    targetPct: Number(fallbackPct.toFixed(2)),
+  };
+}
+
 // Pre-Trade Institutional Guard: 1h/4h MTF Confluence + Breakout Impulse Override + Volume Surge + Net Profit After Fees
 export function evaluatePreTradeGate(params: {
   side: 'LONG' | 'SHORT';
@@ -784,6 +883,30 @@ export function analyzeQuantSignal(
     const invDist = Math.abs(entryPrice - patterns.invalidationLevel);
     if (invDist > atr14 * 0.6 && invDist < stopDistance * 1.45) {
       calibratedSl = patterns.invalidationLevel;
+    }
+  }
+
+  // Align TP1 to Harmonic XABCD Point-D leg target whenever direction & risk-reward bounds pass cleanly
+  const harmonicTpRes = resolveHarmonicDTarget({
+    side: isLong ? 'LONG' : 'SHORT',
+    entryPrice,
+    stopLoss: calibratedSl,
+    fallbackTp: calibratedTp1,
+    harmonic: patterns.harmonic,
+    interval,
+    mode: recommendedMode,
+    atrPct,
+  });
+  if (harmonicTpRes.usedHarmonicD) {
+    calibratedTp1 = harmonicTpRes.takeProfit;
+    // Keep TP2 cleanly beyond TP1 in the trade direction
+    if (isLong && calibratedTp2 <= calibratedTp1 * 1.002) {
+      calibratedTp2 = calibratedTp1 + Math.abs(calibratedTp1 - entryPrice) * 0.55;
+    } else if (!isLong && calibratedTp2 >= calibratedTp1 * 0.998) {
+      calibratedTp2 = Math.max(
+        0.000001,
+        calibratedTp1 - Math.abs(entryPrice - calibratedTp1) * 0.55
+      );
     }
   }
 

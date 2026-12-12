@@ -32,6 +32,7 @@ import {
   computeTimeAdjustedVolumeRatio,
   detectBreakoutImpulse,
   evaluatePreTradeGate,
+  resolveHarmonicDTarget,
 } from './lib/quantEngine';
 import { AmbientSpaceField } from './components/AmbientSpaceField';
 import { ObsidianKineticStrip } from './components/ObsidianKineticStrip';
@@ -647,10 +648,29 @@ export default function App() {
       harvestPace === 'SCALP'
         ? 0.0055
         : Math.max(0.016, (analysis.indicators.atrPct / 100) * 2.5);
-    const targetPrice =
+    const slPct =
+      harvestPace === 'SCALP'
+        ? 0.0032
+        : Math.max(0.011, (analysis.indicators.atrPct / 100) * 1.5);
+    const baseTarget =
       side === 'LONG'
         ? Math.max(analysis.entryPrice * (1 + tpPct), analysis.takeProfit1)
         : Math.min(analysis.entryPrice * (1 - tpPct), analysis.takeProfit1);
+    const slEst =
+      side === 'LONG'
+        ? analysis.entryPrice * (1 - slPct)
+        : analysis.entryPrice * (1 + slPct);
+    const harmonicTarget = resolveHarmonicDTarget({
+      side,
+      entryPrice: analysis.entryPrice,
+      stopLoss: slEst,
+      fallbackTp: baseTarget,
+      harmonic: analysis.patterns.harmonic,
+      interval,
+      mode: marketMode,
+      atrPct: analysis.indicators.atrPct,
+    });
+    const targetPrice = harmonicTarget.takeProfit;
 
     return evaluatePreTradeGate({
       side,
@@ -1332,7 +1352,19 @@ export default function App() {
 
           const tpPct = harvestPace === 'SCALP' ? 0.0055 : Math.max(0.016, (analysis.indicators.atrPct / 100) * 2.5);
           const slPct = harvestPace === 'SCALP' ? 0.0032 : Math.max(0.011, (analysis.indicators.atrPct / 100) * 1.5);
-          const tpPrice = wantLong ? analysis.entryPrice * (1 + tpPct) : analysis.entryPrice * (1 - tpPct);
+          const slPrice = wantLong ? analysis.entryPrice * (1 - slPct) : analysis.entryPrice * (1 + slPct);
+          const baseTpPrice = wantLong ? analysis.entryPrice * (1 + tpPct) : analysis.entryPrice * (1 - tpPct);
+          const harmonicTp = resolveHarmonicDTarget({
+            side,
+            entryPrice: analysis.entryPrice,
+            stopLoss: slPrice,
+            fallbackTp: baseTpPrice,
+            harmonic: analysis.patterns.harmonic,
+            interval,
+            mode: execMode,
+            atrPct: analysis.indicators.atrPct,
+          });
+          const tpPrice = harmonicTp.takeProfit;
 
           const gate = evaluatePreTradeGate({
             side,
@@ -1352,6 +1384,13 @@ export default function App() {
 
           if (!btcMinNotionalBlocked && (!strictPreTradeGuard || gatePassed)) {
             lastAutoEntryRef.current = now;
+            if (harmonicTp.usedHarmonicD) {
+              pushEvent(
+                'OPEN',
+                `هدف هارمونيك D (${interval}): تم ضبط هدف ${symbol} على $${formatPrice(tpPrice)} (${harmonicTp.harmonicName} · ${harmonicTp.targetPct}%)`,
+                `Harmonic D Target (${interval}): locked ${symbol} TP at $${formatPrice(tpPrice)} (${harmonicTp.harmonicName} · ${harmonicTp.targetPct}%)`
+              );
+            }
             openPosition({
               targetSymbol: symbol,
               side,
@@ -1359,10 +1398,14 @@ export default function App() {
               leverage: lev,
               marginUsd: margin,
               entryPrice: analysis.entryPrice,
-              stopLoss: wantLong ? analysis.entryPrice * (1 - slPct) : analysis.entryPrice * (1 + slPct),
+              stopLoss: slPrice,
               takeProfit: tpPrice,
               conviction: Math.max(analysis.conviction, chartImpulse.strength),
-              strategyName: impulseActive ? 'BREAKOUT_IMPULSE_SNIPER' : vaultConfig.activeStrategy,
+              strategyName: impulseActive
+                ? 'BREAKOUT_IMPULSE_SNIPER'
+                : harmonicTp.usedHarmonicD
+                  ? 'HARMONIC_D_SNIPER'
+                  : vaultConfig.activeStrategy,
             });
             return;
           } else {
@@ -1599,7 +1642,73 @@ export default function App() {
               continue;
             }
 
-            // Verified setup (with BTC Leader & Breakout Impulse Override!) -> Execute immediately!
+            // Verified setup (with BTC Leader & Breakout Impulse Override!) -> Check fast 5m/15m Harmonic D-leg TP target safely before executing!
+            const slPrice = wantLong
+              ? candAnalysis.entryPrice * (1 - slPct)
+              : candAnalysis.entryPrice * (1 + slPct);
+            const baseTpPrice = wantLong
+              ? candAnalysis.entryPrice * (1 + tpPct)
+              : candAnalysis.entryPrice * (1 - tpPct);
+
+            let finalTpPrice = baseTpPrice;
+            let harmonicTpSource: { tf: Timeframe; name: string; pct: number } | null = null;
+
+            // Priority 1: Live 5m Harmonic XABCD Point-D leg target (high hit-rate on fast lower timeframes!)
+            try {
+              const r5 = await fetch(
+                `/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=5m&limit=100`
+              );
+              if (r5.ok) {
+                const d5 = (await r5.json()) as { candles?: Candle[] };
+                const c5 = d5.candles ?? [];
+                if (c5.length >= 35) {
+                  const a5 = analyzeQuantSignal(c5, ticker.symbol, '5m', 0, 0, execMode);
+                  const h5 = resolveHarmonicDTarget({
+                    side,
+                    entryPrice: candAnalysis.entryPrice,
+                    stopLoss: slPrice,
+                    fallbackTp: baseTpPrice,
+                    harmonic: a5.patterns.harmonic,
+                    interval: '5m',
+                    mode: execMode,
+                    atrPct: a5.indicators.atrPct,
+                  });
+                  if (h5.usedHarmonicD && h5.harmonicName) {
+                    finalTpPrice = h5.takeProfit;
+                    harmonicTpSource = { tf: '5m', name: h5.harmonicName, pct: h5.targetPct };
+                  }
+                }
+              }
+            } catch {
+              // Non-fatal: safely falls through to 15m Harmonic D or base ATR TP
+            }
+
+            // Priority 2: 15m Harmonic XABCD Point-D leg target
+            if (!harmonicTpSource) {
+              const h15 = resolveHarmonicDTarget({
+                side,
+                entryPrice: candAnalysis.entryPrice,
+                stopLoss: slPrice,
+                fallbackTp: baseTpPrice,
+                harmonic: candAnalysis.patterns.harmonic,
+                interval: '15m',
+                mode: execMode,
+                atrPct: candAnalysis.indicators.atrPct,
+              });
+              if (h15.usedHarmonicD && h15.harmonicName) {
+                finalTpPrice = h15.takeProfit;
+                harmonicTpSource = { tf: '15m', name: h15.harmonicName, pct: h15.targetPct };
+              }
+            }
+
+            if (harmonicTpSource) {
+              pushEvent(
+                'OPEN',
+                `هدف هارمونيك D (${harmonicTpSource.tf}): تم ضبط هدف ${ticker.symbol} على $${formatPrice(finalTpPrice)} (${harmonicTpSource.name} · ${harmonicTpSource.pct}%)`,
+                `Harmonic D Target (${harmonicTpSource.tf}): locked ${ticker.symbol} TP at $${formatPrice(finalTpPrice)} (${harmonicTpSource.name} · ${harmonicTpSource.pct}%)`
+              );
+            }
+
             openPosition({
               targetSymbol: ticker.symbol,
               side,
@@ -1607,14 +1716,14 @@ export default function App() {
               leverage: lev,
               marginUsd: margin,
               entryPrice: candAnalysis.entryPrice,
-              stopLoss: wantLong
-                ? candAnalysis.entryPrice * (1 - slPct)
-                : candAnalysis.entryPrice * (1 + slPct),
-              takeProfit: wantLong
-                ? candAnalysis.entryPrice * (1 + tpPct)
-                : candAnalysis.entryPrice * (1 - tpPct),
+              stopLoss: slPrice,
+              takeProfit: finalTpPrice,
               conviction: Math.max(candAnalysis.conviction, coinImpulse.strength),
-              strategyName: hasImpulseOverride ? 'BTC_IMPULSE_HUNTER' : 'MULTI_SECTOR_SCANNER',
+              strategyName: hasImpulseOverride
+                ? 'BTC_IMPULSE_HUNTER'
+                : harmonicTpSource
+                  ? 'HARMONIC_D_SCANNER'
+                  : 'MULTI_SECTOR_SCANNER',
             });
             return;
           } catch {
@@ -2441,16 +2550,28 @@ export default function App() {
                         onClick={() => {
                           const tpPct = harvestPace === 'SCALP' ? 0.004 : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
                           const slPct = harvestPace === 'SCALP' ? 0.003 : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
+                          const slPrice = analysis.entryPrice * (1 - slPct);
+                          const baseTp = analysis.entryPrice * (1 + tpPct);
+                          const harmonicTp = resolveHarmonicDTarget({
+                            side: 'LONG',
+                            entryPrice: analysis.entryPrice,
+                            stopLoss: slPrice,
+                            fallbackTp: baseTp,
+                            harmonic: analysis.patterns.harmonic,
+                            interval,
+                            mode: marketMode,
+                            atrPct: analysis.indicators.atrPct,
+                          });
                           openPosition({
                             side: 'LONG',
                             mode: marketMode,
                             leverage: marketMode === 'SPOT' ? 1 : manualLeverage,
                             marginUsd: orderMarginUsd,
                             entryPrice: analysis.entryPrice,
-                            stopLoss: analysis.entryPrice * (1 - slPct),
-                            takeProfit: analysis.entryPrice * (1 + tpPct),
+                            stopLoss: slPrice,
+                            takeProfit: harmonicTp.takeProfit,
                             conviction: analysis.conviction,
-                            strategyName: 'MANUAL_TERMINAL',
+                            strategyName: harmonicTp.usedHarmonicD ? 'MANUAL_HARMONIC_D' : 'MANUAL_TERMINAL',
                           });
                         }}
                         className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
@@ -2465,16 +2586,28 @@ export default function App() {
                           onClick={() => {
                             const tpPct = harvestPace === 'SCALP' ? 0.004 : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
                             const slPct = harvestPace === 'SCALP' ? 0.003 : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
+                            const slPrice = analysis.entryPrice * (1 + slPct);
+                            const baseTp = analysis.entryPrice * (1 - tpPct);
+                            const harmonicTp = resolveHarmonicDTarget({
+                              side: 'SHORT',
+                              entryPrice: analysis.entryPrice,
+                              stopLoss: slPrice,
+                              fallbackTp: baseTp,
+                              harmonic: analysis.patterns.harmonic,
+                              interval,
+                              mode: 'FUTURES',
+                              atrPct: analysis.indicators.atrPct,
+                            });
                             openPosition({
                               side: 'SHORT',
                               mode: 'FUTURES',
                               leverage: manualLeverage,
                               marginUsd: orderMarginUsd,
                               entryPrice: analysis.entryPrice,
-                              stopLoss: analysis.entryPrice * (1 + slPct),
-                              takeProfit: analysis.entryPrice * (1 - tpPct),
+                              stopLoss: slPrice,
+                              takeProfit: harmonicTp.takeProfit,
                               conviction: analysis.conviction,
-                              strategyName: 'MANUAL_TERMINAL',
+                              strategyName: harmonicTp.usedHarmonicD ? 'MANUAL_HARMONIC_D' : 'MANUAL_TERMINAL',
                             });
                           }}
                           className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-lg bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"

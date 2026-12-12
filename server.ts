@@ -9,13 +9,25 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '256kb' }));
 app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   next();
+});
+
+// Fast zero-dependency health check for Render.com zero-downtime deploys & uptime monitors
+app.get(['/healthz', '/api/health'], (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    status: 'healthy',
+    env: process.env.NODE_ENV || 'development',
+    uptimeSec: Math.round(process.uptime()),
+    timestamp: Date.now(),
+  });
 });
 
 // Allowed crypto pairs & intervals for strict input validation
@@ -3472,8 +3484,21 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '7d',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        index: false,
+        maxAge: '1h',
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
@@ -3485,16 +3510,32 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Astral Quant server running on http://0.0.0.0:${PORT}`);
+  let guardianTimer: NodeJS.Timeout | null = null;
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Astral Quant server running on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
     // Boot 24/7 Server-Side Binance Futures Auto-Protection Guardian (ultra-low-weight 30s cycle, respects rate-limit backoff)
     setTimeout(() => {
       void runBinancePositionGuardian();
     }, 3500);
-    setInterval(() => {
+    guardianTimer = setInterval(() => {
       void runBinancePositionGuardian();
     }, 30_000);
   });
+
+  // Graceful shutdown for Render.com rolling deploys
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Astral Quant gracefully...`);
+    if (guardianTimer) {
+      clearInterval(guardianTimer);
+      guardianTimer = null;
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();
