@@ -5,17 +5,17 @@ import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { Candle, HarvestPace, ServerAutopilotConfig, ServerAutopilotLogItem } from './src/types/market';
+import type { Candle, HarvestPace, ServerAutopilotConfig, ServerAutopilotLogItem } from './src/types/market.ts';
 import {
   detectBreakoutImpulse,
   evaluateSniperAPlusSetup,
   selectAdaptiveTradeProfile,
-} from './src/lib/quantEngine';
+} from './src/lib/quantEngine.ts';
 import {
   buildSelfLearningProfile,
   computeDynamicTradeMargin,
   evaluateLearnedAdjustment,
-} from './src/lib/learningEngine';
+} from './src/lib/learningEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
