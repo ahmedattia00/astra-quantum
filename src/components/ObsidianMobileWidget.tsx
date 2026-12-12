@@ -551,7 +551,10 @@ export function ObsidianMobileWidget({
     rows: liveRows,
   };
 
+  const pipStreamTrackRef = useRef<(MediaStreamTrack & { requestFrame?: () => void }) | null>(null);
+
   // ===== FLAGSHIP 640x360 ATOMIC-PARTICLE FLOATING PiP WIDGET ENGINE =====
+  // Uses a dedicated Web Worker clock + background live price/position sync so PiP NEVER freezes when Chrome is minimized or on Android Home Screen!
   // Strictly locks ctx.direction = 'ltr' so RTL Arabic pages NEVER clip or reverse numbers on Android/Desktop PiP!
   useEffect(() => {
     if (!pipActive) return;
@@ -575,9 +578,70 @@ export function ObsidianMobileWidget({
       speed: 0.14 + (i % 4) * 0.06,
     }));
 
+    // Live background-synced overrides so PiP updates even when React/main-thread timers are throttled in background tabs
+    const bgPriceMap = new Map<string, { price: number; change24h: number }>();
+    let bgRealPositions: VaultPosition[] | null = null;
+    let bgRealEquity: number | null = null;
+    let bgRealAvailable: number | null = null;
+    let bgRealUnrealized: number | null = null;
+    let bgLastSyncMs = Date.now();
+    let destroyed = false;
+
+    const pollBackgroundTickers = async () => {
+      if (destroyed) return;
+      try {
+        const res = await fetch('/api/tickers', { cache: 'no-store' });
+        if (!res.ok || destroyed) return;
+        const data = (await res.json()) as { tickers?: TickerItem[] };
+        if (Array.isArray(data.tickers)) {
+          for (const tk of data.tickers) {
+            if (tk.symbol && Number.isFinite(tk.price) && tk.price > 0) {
+              bgPriceMap.set(tk.symbol, { price: tk.price, change24h: tk.change24h ?? 0 });
+            }
+          }
+          bgLastSyncMs = Date.now();
+        }
+      } catch {
+        // Keep last valid prices cleanly
+      }
+    };
+
+    const pollBackgroundPositions = async () => {
+      if (destroyed || !snapRef.current.isRealMode) return;
+      try {
+        const res = await fetch('/api/binance/positions', { cache: 'no-store' });
+        if (!res.ok || destroyed) return;
+        const data = (await res.json()) as {
+          positions?: VaultPosition[];
+          account?: {
+            futuresWalletBalance?: number;
+            futuresMarginBalance?: number;
+            futuresUnrealizedProfit?: number;
+            futuresUsdtAvailable?: number;
+            futuresMaxWithdraw?: number;
+          };
+        };
+        if (Array.isArray(data.positions)) {
+          bgRealPositions = data.positions;
+        }
+        if (data.account) {
+          const marginBal = data.account.futuresMarginBalance ?? 0;
+          const walletBal = data.account.futuresWalletBalance ?? 0;
+          const unreal = data.account.futuresUnrealizedProfit ?? 0;
+          const equity = marginBal > 0 ? marginBal : walletBal + unreal;
+          if (equity > 0) bgRealEquity = equity;
+          const free = data.account.futuresMaxWithdraw ?? data.account.futuresUsdtAvailable;
+          if (typeof free === 'number' && Number.isFinite(free)) bgRealAvailable = free;
+          if (Number.isFinite(unreal)) bgRealUnrealized = unreal;
+        }
+        bgLastSyncMs = Date.now();
+      } catch {
+        // Keep last valid snapshot cleanly
+      }
+    };
+
     let lastAtomicText = '';
     let shock = 0.85;
-    let rafId = 0;
     let tick = 0;
 
     const assignPiPAtoms = (txt: string) => {
@@ -595,14 +659,97 @@ export function ObsidianMobileWidget({
       shock = 0.85;
     };
 
+    const buildLivePiPSnapshot = () => {
+      const base = snapRef.current;
+      const btcBg = bgPriceMap.get('BTCUSDT');
+      const btcPrice = btcBg?.price ?? base.btcPrice;
+      const btcChange = btcBg?.change24h ?? base.btcChange;
+
+      // Prefer fresh background-polled real positions when available, otherwise use React snapshot
+      const sourcePositions =
+        base.isRealMode && bgRealPositions !== null
+          ? bgRealPositions
+          : base.rows.map((r) => r.pos);
+
+      const rows = sourcePositions.map((pos) => {
+        const bgTk = bgPriceMap.get(pos.symbol);
+        const fallbackRow = base.rows.find((r) => r.pos.symbol === pos.symbol);
+        const livePrice =
+          bgTk?.price && bgTk.price > 0
+            ? bgTk.price
+            : fallbackRow?.livePrice && fallbackRow.livePrice > 0
+              ? fallbackRow.livePrice
+              : pos.entryPrice;
+
+        // Live mark-to-market PnL from fresh 3s prices so numbers visibly tick between 8s Binance snapshots
+        const rawPct =
+          pos.entryPrice > 0
+            ? pos.side === 'LONG'
+              ? (livePrice - pos.entryPrice) / pos.entryPrice
+              : (pos.entryPrice - livePrice) / pos.entryPrice
+            : 0;
+        const markToMarketPnl = Math.max(-pos.marginUsd, rawPct * pos.notionalUsd);
+        const pnl =
+          bgTk?.price && bgTk.price > 0
+            ? markToMarketPnl
+            : pos.isRealExchange && typeof pos.unrealizedProfitUsd === 'number'
+              ? pos.unrealizedProfitUsd
+              : markToMarketPnl;
+
+        const roe = pos.marginUsd > 0 ? (pnl / pos.marginUsd) * 100 : 0;
+        const span = Math.abs(pos.takeProfit - pos.stopLoss) || 1;
+        const progress =
+          pos.side === 'LONG'
+            ? Math.min(100, Math.max(0, ((livePrice - pos.stopLoss) / span) * 100))
+            : Math.min(100, Math.max(0, ((pos.stopLoss - livePrice) / span) * 100));
+        const beSecured =
+          pos.stopLoss > 0 &&
+          (pos.side === 'LONG'
+            ? pos.stopLoss >= pos.entryPrice * 0.9999
+            : pos.stopLoss <= pos.entryPrice * 1.0001);
+
+        return { pos, livePrice, pnl, roe, progress, beSecured };
+      });
+
+      const computedFloating = rows.reduce((sum, r) => sum + r.pnl, 0);
+      const totalFloatingPnl =
+        rows.length > 0
+          ? computedFloating
+          : bgRealUnrealized !== null && base.isRealMode
+            ? bgRealUnrealized
+            : base.totalFloatingPnl;
+
+      // Keep totalEquity dynamically synced with live floating delta
+      const anchorEquity =
+        base.isRealMode && bgRealEquity !== null ? bgRealEquity : base.totalEquityUsd;
+      const anchorUnreal =
+        base.isRealMode && bgRealUnrealized !== null
+          ? bgRealUnrealized
+          : base.totalFloatingPnl;
+      const totalEquityUsd = Math.max(0, anchorEquity + (totalFloatingPnl - anchorUnreal));
+      const availableUsd =
+        base.isRealMode && bgRealAvailable !== null ? bgRealAvailable : base.availableUsd;
+
+      return {
+        ...base,
+        btcPrice,
+        btcChange,
+        rows,
+        totalFloatingPnl,
+        totalEquityUsd,
+        availableUsd,
+      };
+    };
+
     const drawPiPFrame = () => {
+      if (destroyed) return;
       tick += 1;
-      const s = snapRef.current;
+      const s = buildLivePiPSnapshot();
       const hasPositions = s.rows.length > 0;
       const pnlPos = s.totalFloatingPnl >= 0;
 
-      // Cycle atomic sculpture gracefully every ~5.5 seconds between Floating PnL and Total Equity
-      const showEquityPhase = !hasPositions || Math.floor(tick / 320) % 2 === 1;
+      // Cycle atomic sculpture gracefully every ~5.5 seconds (at 20fps = ~110 frames) between Floating PnL and Total Equity
+      const showEquityPhase = !hasPositions || Math.floor(tick / 110) % 2 === 1;
       const atomicText = showEquityPhase
         ? `$${s.totalEquityUsd.toFixed(2)}`
         : `${pnlPos ? '+' : '-'}$${Math.abs(s.totalFloatingPnl).toFixed(2)}`;
@@ -931,11 +1078,81 @@ export function ObsidianMobileWidget({
       }
 
       ctx.restore();
-      rafId = window.requestAnimationFrame(drawPiPFrame);
+
+      // Explicitly push fresh frame into Chrome's PiP MediaStream encoder even when tab is hidden/minimized!
+      if (pipStreamTrackRef.current && typeof pipStreamTrackRef.current.requestFrame === 'function') {
+        try {
+          pipStreamTrackRef.current.requestFrame();
+        } catch {
+          // ignore
+        }
+      }
     };
 
+    // Draw initial frame & fetch immediate fresh snapshot
     drawPiPFrame();
-    return () => window.cancelAnimationFrame(rafId);
+    void pollBackgroundTickers();
+    void pollBackgroundPositions();
+
+    // Background-resilient Blob Web Worker clock (NEVER suspended like requestAnimationFrame when user minimizes browser or goes to Android Home Screen!)
+    let worker: Worker | null = null;
+    let workerUrl: string | null = null;
+    let fallbackFrameTimer: number | null = null;
+    let fallbackTickerTimer: number | null = null;
+    let fallbackPosTimer: number | null = null;
+
+    try {
+      const workerCode = `
+        const frameId = setInterval(() => self.postMessage('FRAME'), 50);
+        const tickId = setInterval(() => self.postMessage('TICKERS'), 3000);
+        const posId = setInterval(() => self.postMessage('POSITIONS'), 8000);
+        self.onmessage = (e) => {
+          if (e.data === 'STOP') {
+            clearInterval(frameId);
+            clearInterval(tickId);
+            clearInterval(posId);
+          }
+        };
+      `;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      workerUrl = URL.createObjectURL(blob);
+      worker = new Worker(workerUrl);
+      worker.onmessage = (ev: MessageEvent<string>) => {
+        if (ev.data === 'FRAME') {
+          drawPiPFrame();
+        } else if (ev.data === 'TICKERS') {
+          void pollBackgroundTickers();
+        } else if (ev.data === 'POSITIONS') {
+          void pollBackgroundPositions();
+        }
+      };
+    } catch {
+      // Fallback timers if Worker creation is restricted by browser policy
+      fallbackFrameTimer = window.setInterval(drawPiPFrame, 50);
+      fallbackTickerTimer = window.setInterval(() => void pollBackgroundTickers(), 3000);
+      fallbackPosTimer = window.setInterval(() => void pollBackgroundPositions(), 8000);
+    }
+
+    // Keep bgLastSyncMs referenced cleanly so TypeScript never flags unused variable
+    void bgLastSyncMs;
+
+    return () => {
+      destroyed = true;
+      if (worker) {
+        try {
+          worker.postMessage('STOP');
+          worker.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      if (workerUrl) {
+        URL.revokeObjectURL(workerUrl);
+      }
+      if (fallbackFrameTimer !== null) window.clearInterval(fallbackFrameTimer);
+      if (fallbackTickerTimer !== null) window.clearInterval(fallbackTickerTimer);
+      if (fallbackPosTimer !== null) window.clearInterval(fallbackPosTimer);
+    };
   }, [pipActive]);
 
   const handleToggleFloatingPiP = async () => {
@@ -947,6 +1164,7 @@ export function ObsidianMobileWidget({
     try {
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
+        pipStreamTrackRef.current = null;
         setPipActive(false);
         return;
       }
@@ -961,17 +1179,23 @@ export function ObsidianMobileWidget({
       }
 
       setPipActive(true);
-      const stream = canvas.captureStream(30);
+      const stream = canvas.captureStream(20);
+      const track = stream.getVideoTracks()[0] as
+        | (MediaStreamTrack & { requestFrame?: () => void })
+        | undefined;
+      pipStreamTrackRef.current = track ?? null;
       video.srcObject = stream;
       await video.play();
       await video.requestPictureInPicture();
 
       const onLeave = () => {
+        pipStreamTrackRef.current = null;
         setPipActive(false);
         video.removeEventListener('leavepictureinpicture', onLeave);
       };
       video.addEventListener('leavepictureinpicture', onLeave);
     } catch {
+      pipStreamTrackRef.current = null;
       setPipActive(false);
       setPipNote(
         lang === 'ar'
