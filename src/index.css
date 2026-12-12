@@ -16,8 +16,14 @@
     font-family: var(--font-sans-en);
   }
 
-  html, body {
+  html {
     background-color: #020307;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: transparent;
     color: #E2E8F0;
     overflow-x: hidden;
     overscroll-behavior-y: none;

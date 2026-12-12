@@ -31,8 +31,8 @@ interface ObsidianMobileWidgetProps {
   onClosePosition: (id: string, reason: 'MANUAL_TP' | 'MANUAL_CLOSE') => void;
 }
 
-// 5x7 luminous starlight dot-matrix glyphs matching ObsidianTheaterMode's cosmic centerpiece
-const DOT_GLYPHS: Record<string, string[]> = {
+// Identical 5x7 glyph geometry to ObsidianTheaterMode for signature Atomic Particle Assembly
+const ATOMIC_GLYPHS: Record<string, string[]> = {
   '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
   '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
   '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
@@ -48,7 +48,24 @@ const DOT_GLYPHS: Record<string, string[]> = {
   '$': ['00100', '01111', '10100', '01110', '00101', '11110', '00100'],
   '.': ['00000', '00000', '00000', '00000', '00000', '01100', '01100'],
   ',': ['00000', '00000', '00000', '00000', '00100', '00100', '01000'],
+  '%': ['11001', '11010', '00100', '01000', '10110', '00110', '00000'],
+  ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000'],
 };
+
+interface AtomicDot {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  tx: number;
+  ty: number;
+  active: boolean;
+  orbitAngle: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  size: number;
+  phase: number;
+}
 
 interface StarParticle {
   x: number;
@@ -60,7 +77,89 @@ interface StarParticle {
   hue: 'cyan' | 'emerald' | 'white' | 'indigo';
 }
 
-function StarlightMatrixBeacon({
+function sampleAtomicGlyphPoints(
+  text: string,
+  centerX: number,
+  centerY: number,
+  maxWidth: number,
+  maxHeight: number,
+  subCluster: 2 | 4 = 4
+): Array<{ x: number; y: number }> {
+  const clean = text.slice(0, 12);
+  const chars = clean.length;
+  if (chars === 0) return [];
+
+  const colsPerChar = 6;
+  const totalCols = chars * colsPerChar - 1;
+  const cell = Math.min(18, maxWidth / totalCols, maxHeight / 7);
+
+  const totalW = totalCols * cell;
+  const totalH = 7 * cell;
+  const startX = centerX - totalW / 2;
+  const startY = centerY - totalH / 2;
+  const sub = cell * 0.34;
+
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let c = 0; c < chars; c++) {
+    const glyph = ATOMIC_GLYPHS[clean[c]];
+    if (!glyph) continue;
+    for (let r = 0; r < 7; r++) {
+      for (let col = 0; col < 5; col++) {
+        if (glyph[r][col] !== '1') continue;
+        const bx = startX + (c * colsPerChar + col) * cell;
+        const by = startY + r * cell;
+        if (subCluster === 4) {
+          pts.push({ x: bx - sub, y: by - sub });
+          pts.push({ x: bx + sub, y: by - sub });
+          pts.push({ x: bx - sub, y: by + sub });
+          pts.push({ x: bx + sub, y: by + sub });
+        } else {
+          pts.push({ x: bx - sub * 0.65, y: by - sub * 0.45 });
+          pts.push({ x: bx + sub * 0.65, y: by + sub * 0.45 });
+        }
+      }
+    }
+  }
+  return pts;
+}
+
+function createAtomicPool(poolSize: number, cx: number, cy: number, maxOrbit: number): AtomicDot[] {
+  return Array.from({ length: poolSize }, (_, i) => ({
+    x: cx + Math.cos(i * 2.39996) * maxOrbit * 0.85,
+    y: cy + Math.sin(i * 2.39996) * maxOrbit * 0.52,
+    vx: 0,
+    vy: 0,
+    tx: cx,
+    ty: cy,
+    active: false,
+    orbitAngle: i * 2.39996,
+    orbitRadius: maxOrbit * 0.48 + (i % 8) * (maxOrbit * 0.08),
+    orbitSpeed: 0.0028 + (i % 5) * 0.0008,
+    size: i % 6 === 0 ? 2.1 : 1.5,
+    phase: i * 0.37,
+  }));
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+// Genuine Spring-Physics Atomic Particle Assembly Sculpture (identical craft to ObsidianTheaterMode)
+function AtomicSculptureBeacon({
   text,
   tone,
 }: {
@@ -68,6 +167,17 @@ function StarlightMatrixBeacon({
   tone: 'emerald' | 'rose' | 'cyan';
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textRef = useRef(text);
+  const toneRef = useRef(tone);
+  const shockRef = useRef(0.75);
+
+  useEffect(() => {
+    if (textRef.current !== text || toneRef.current !== tone) {
+      textRef.current = text;
+      toneRef.current = tone;
+      shockRef.current = 0.88;
+    }
+  }, [text, tone]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -75,107 +185,139 @@ function StarlightMatrixBeacon({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const POOL = 560;
+    let cssW = canvas.clientWidth || 340;
+    let cssH = canvas.clientHeight || 112;
+    const dots = createAtomicPool(POOL, cssW * 0.5, cssH * 0.5, Math.min(cssW * 0.44, 155));
+    let lastAssignedText = '';
+    let lastW = 0;
+
+    const assignTargets = (targetText: string) => {
+      const pts = sampleAtomicGlyphPoints(
+        targetText,
+        cssW * 0.5,
+        cssH * 0.5,
+        cssW - 28,
+        cssH - 22,
+        4
+      );
+      for (let i = 0; i < POOL; i++) {
+        const d = dots[i];
+        if (i < pts.length) {
+          d.active = true;
+          d.tx = pts[i].x;
+          d.ty = pts[i].y;
+        } else {
+          d.active = false;
+        }
+      }
+    };
+
     let rafId = 0;
-    let frame = 0;
-
-    const palette =
-      tone === 'emerald'
-        ? {
-            core: '#ECFDF5',
-            mid: '#34D399',
-            glow: 'rgba(16, 185, 129, 0.72)',
-            halo: 'rgba(56, 189, 248, 0.22)',
-          }
-        : tone === 'rose'
-          ? {
-              core: '#FFF1F2',
-              mid: '#FB7185',
-              glow: 'rgba(244, 63, 94, 0.72)',
-              halo: 'rgba(244, 63, 94, 0.2)',
-            }
-          : {
-              core: '#F0F9FF',
-              mid: '#38BDF8',
-              glow: 'rgba(56, 189, 248, 0.72)',
-              halo: 'rgba(129, 140, 248, 0.2)',
-            };
-
-    const chars = text.split('');
-    const colsPerChar = 5;
-    const gapCols = 1.35;
-    const totalCols = Math.max(1, chars.length * (colsPerChar + gapCols) - gapCols);
+    let t = 0;
 
     const draw = () => {
-      frame += 1;
+      t += 1;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const cssW = canvas.clientWidth || 320;
-      const cssH = canvas.clientHeight || 86;
+      cssW = canvas.clientWidth || 340;
+      cssH = canvas.clientHeight || 112;
       if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
       }
+
+      if (textRef.current !== lastAssignedText || Math.abs(cssW - lastW) > 4) {
+        lastAssignedText = textRef.current;
+        lastW = cssW;
+        assignTargets(lastAssignedText);
+      }
+
+      const shock = shockRef.current;
+      if (shock > 0.005) shockRef.current *= 0.93;
+      else shockRef.current = 0;
+
       ctx.save();
-      ctx.scale(dpr, dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
 
-      // Soft ambient nebula behind the floating starlight digits
-      const bgGlow = ctx.createRadialGradient(
-        cssW * 0.5,
-        cssH * 0.5,
-        6,
-        cssW * 0.5,
-        cssH * 0.5,
-        cssW * 0.48
-      );
-      bgGlow.addColorStop(0, palette.halo);
-      bgGlow.addColorStop(1, 'rgba(2, 3, 7, 0)');
-      ctx.fillStyle = bgGlow;
+      const cx = cssW * 0.5;
+      const cy = cssH * 0.5;
+      const moodRgb =
+        toneRef.current === 'emerald'
+          ? '0, 245, 184'
+          : toneRef.current === 'rose'
+            ? '255, 46, 99'
+            : '56, 189, 248';
+
+      // Ambient cosmic nebula aura
+      const aura = ctx.createRadialGradient(cx, cy, 8, cx, cy, cssW * (0.44 + shock * 0.1));
+      aura.addColorStop(0, `rgba(${moodRgb}, ${0.18 + shock * 0.15})`);
+      aura.addColorStop(0.55, `rgba(99, 102, 241, ${0.06 + shock * 0.05})`);
+      aura.addColorStop(1, 'rgba(2, 3, 7, 0)');
+      ctx.fillStyle = aura;
       ctx.fillRect(0, 0, cssW, cssH);
 
-      const cell = Math.min((cssW - 24) / totalCols, (cssH - 18) / 7);
-      const totalW = totalCols * cell;
-      const totalH = 7 * cell;
-      const startX = (cssW - totalW) / 2;
-      const startY = (cssH - totalH) / 2;
+      // Morph shockwave ring when value updates
+      if (shock > 0.025) {
+        const ringR = (1 - shock) * cssW * 0.42 + 18;
+        ctx.strokeStyle = `rgba(${moodRgb}, ${shock * 0.45})`;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
 
-      chars.forEach((ch, charIdx) => {
-        const glyph = DOT_GLYPHS[ch] ?? DOT_GLYPHS['0'];
-        const charX = startX + charIdx * (colsPerChar + gapCols) * cell;
-        for (let row = 0; row < 7; row++) {
-          const line = glyph[row];
-          for (let col = 0; col < 5; col++) {
-            if (line[col] !== '1') continue;
-            const seed = charIdx * 41 + row * 13 + col * 7;
-            const shimmer = 0.72 + 0.28 * Math.sin(frame * 0.055 + seed * 0.65);
-            const driftX = Math.sin(frame * 0.03 + seed) * 0.42;
-            const driftY = Math.cos(frame * 0.035 + seed) * 0.42;
-            const cx = charX + (col + 0.5) * cell + driftX;
-            const cy = startY + (row + 0.5) * cell + driftY;
-            const radius = Math.max(1.35, cell * 0.27) * (0.88 + 0.22 * shimmer);
+      for (let i = 0; i < POOL; i++) {
+        const d = dots[i];
+        if (d.active) {
+          const dx = d.tx - d.x;
+          const dy = d.ty - d.y;
+          d.vx = (d.vx + dx * 0.085) * 0.77;
+          d.vy = (d.vy + dy * 0.085) * 0.77;
+          d.x += d.vx;
+          d.y += d.vy;
 
-            // Outer bloom
+          const shimmer = 0.8 + 0.2 * Math.sin(t * 0.085 + d.phase);
+          const jx = Math.cos(t * 0.055 + d.phase) * (0.4 + shock * 1.8);
+          const jy = Math.sin(t * 0.065 + d.phase) * (0.4 + shock * 1.8);
+
+          if (i % 5 === 0) {
+            ctx.fillStyle = `rgba(${moodRgb}, ${Math.min(1, shimmer)})`;
+          } else if (i % 7 === 0) {
+            ctx.fillStyle = `rgba(165, 180, 252, ${shimmer * 0.94})`;
+          } else {
+            ctx.fillStyle = `rgba(248, 250, 252, ${shimmer * 0.96})`;
+          }
+
+          ctx.beginPath();
+          ctx.arc(d.x + jx, d.y + jy, d.size + shock * 0.35, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (i % 9 === 0 && shimmer > 0.86) {
+            ctx.fillStyle = `rgba(${moodRgb}, ${0.24 * shimmer})`;
             ctx.beginPath();
-            ctx.fillStyle = palette.glow;
-            ctx.globalAlpha = 0.22 * shimmer;
-            ctx.arc(cx, cy, radius * 2.25, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Mid chromatic dot
-            ctx.beginPath();
-            ctx.fillStyle = palette.mid;
-            ctx.globalAlpha = 0.78 * shimmer;
-            ctx.arc(cx, cy, radius * 1.15, 0, Math.PI * 2);
-            ctx.fill();
-
-            // Specular starlight core
-            ctx.beginPath();
-            ctx.fillStyle = palette.core;
-            ctx.globalAlpha = 0.96;
-            ctx.arc(cx, cy, radius * 0.52, 0, Math.PI * 2);
+            ctx.arc(d.x + jx, d.y + jy, 4.4, 0, Math.PI * 2);
             ctx.fill();
           }
+        } else {
+          // Orbiting stardust atoms around the sculpture
+          const ang = d.orbitAngle + t * d.orbitSpeed;
+          const curve = 1 + 0.18 * Math.cos(ang * 4 - t * 0.01);
+          const ox = cx + Math.cos(ang) * d.orbitRadius * curve;
+          const oy = cy + Math.sin(ang) * d.orbitRadius * 0.38 * curve;
+          d.x += (ox - d.x) * 0.065;
+          d.y += (oy - d.y) * 0.065;
+
+          const tw = 0.45 + 0.45 * Math.sin(t * 0.055 + d.phase);
+          ctx.fillStyle =
+            i % 3 === 0
+              ? `rgba(${moodRgb}, ${0.32 * tw})`
+              : `rgba(165, 180, 252, ${0.24 * tw})`;
+          ctx.beginPath();
+          ctx.arc(d.x, d.y, 1.0, 0, Math.PI * 2);
+          ctx.fill();
         }
-      });
+      }
 
       ctx.restore();
       rafId = window.requestAnimationFrame(draw);
@@ -183,13 +325,13 @@ function StarlightMatrixBeacon({
 
     draw();
     return () => window.cancelAnimationFrame(rafId);
-  }, [text, tone]);
+  }, []);
 
   return (
     <canvas
       ref={canvasRef}
       aria-label={text}
-      className="w-full h-[84px] sm:h-[96px] block select-none"
+      className="w-full h-[108px] sm:h-[124px] block select-none"
     />
   );
 }
@@ -238,7 +380,12 @@ export function ObsidianMobileWidget({
         pos.side === 'LONG'
           ? Math.min(100, Math.max(0, ((livePrice - pos.stopLoss) / span) * 100))
           : Math.min(100, Math.max(0, ((pos.stopLoss - livePrice) / span) * 100));
-      return { pos, livePrice, pnl, roe, progress, tk };
+      const beSecured =
+        pos.stopLoss > 0 &&
+        (pos.side === 'LONG'
+          ? pos.stopLoss >= pos.entryPrice * 0.9999
+          : pos.stopLoss <= pos.entryPrice * 1.0001);
+      return { pos, livePrice, pnl, roe, progress, beSecured, tk };
     });
   }, [positions, tickerMap]);
 
@@ -259,7 +406,7 @@ export function ObsidianMobileWidget({
       : 'rose'
     : 'cyan';
 
-  // Full-viewport 60fps Living Cosmic Obsidian Canvas (nebula, drifting stars, rotating telemetry orbits)
+  // Full-viewport 60fps Living Cosmic Obsidian Backdrop Canvas
   const bgPolarityRef = useRef({ isPositivePnl, hasPositions: liveRows.length > 0 });
   bgPolarityRef.current = { isPositivePnl, hasPositions: liveRows.length > 0 };
 
@@ -271,7 +418,7 @@ export function ObsidianMobileWidget({
 
     let rafId = 0;
     let tick = 0;
-    const stars: StarParticle[] = Array.from({ length: 78 }, (_, idx) => {
+    const stars: StarParticle[] = Array.from({ length: 82 }, (_, idx) => {
       const hues: StarParticle['hue'][] = ['cyan', 'white', 'emerald', 'indigo'];
       return {
         x: Math.random(),
@@ -295,17 +442,13 @@ export function ObsidianMobileWidget({
       }
 
       ctx.save();
-      ctx.scale(dpr, dpr);
-
-      // Deep space obsidian void
-      ctx.fillStyle = '#020307';
-      ctx.fillRect(0, 0, W, H);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
 
       const { isPositivePnl: posPnl, hasPositions } = bgPolarityRef.current;
       const focalX = W * 0.5;
       const focalY = Math.min(H * 0.32, 270);
 
-      // Primary living nebula bloom tinted by PnL state
       const nebula = ctx.createRadialGradient(
         focalX,
         focalY,
@@ -315,32 +458,20 @@ export function ObsidianMobileWidget({
         Math.max(W, H) * 0.65
       );
       if (hasPositions && !posPnl) {
-        nebula.addColorStop(0, 'rgba(244, 63, 94, 0.14)');
+        nebula.addColorStop(0, 'rgba(255, 46, 99, 0.14)');
         nebula.addColorStop(0.35, 'rgba(30, 27, 75, 0.16)');
         nebula.addColorStop(1, 'rgba(2, 3, 7, 0)');
       } else {
-        nebula.addColorStop(0, hasPositions ? 'rgba(16, 185, 129, 0.15)' : 'rgba(56, 189, 248, 0.14)');
+        nebula.addColorStop(
+          0,
+          hasPositions ? 'rgba(0, 245, 184, 0.15)' : 'rgba(56, 189, 248, 0.14)'
+        );
         nebula.addColorStop(0.36, 'rgba(14, 116, 144, 0.11)');
         nebula.addColorStop(1, 'rgba(2, 3, 7, 0)');
       }
       ctx.fillStyle = nebula;
       ctx.fillRect(0, 0, W, H);
 
-      // Secondary deep indigo horizon glow
-      const bottomGlow = ctx.createRadialGradient(
-        W * 0.82,
-        H * 0.88,
-        10,
-        W * 0.82,
-        H * 0.88,
-        Math.max(W, H) * 0.45
-      );
-      bottomGlow.addColorStop(0, 'rgba(56, 189, 248, 0.08)');
-      bottomGlow.addColorStop(1, 'rgba(2, 3, 7, 0)');
-      ctx.fillStyle = bottomGlow;
-      ctx.fillRect(0, 0, W, H);
-
-      // Concentric rotating cosmic orbital rings around focal beacon
       const rings = [118, 195, 290, 410];
       rings.forEach((radius, rIdx) => {
         ctx.save();
@@ -349,32 +480,28 @@ export function ObsidianMobileWidget({
 
         ctx.beginPath();
         ctx.strokeStyle =
-          rIdx === 0
-            ? 'rgba(103, 232, 249, 0.14)'
-            : 'rgba(148, 163, 184, 0.07)';
+          rIdx === 0 ? 'rgba(103, 232, 249, 0.15)' : 'rgba(148, 163, 184, 0.07)';
         ctx.lineWidth = rIdx === 0 ? 1.1 : 0.85;
         ctx.setLineDash(rIdx % 2 === 1 ? [4, 9] : []);
         ctx.arc(0, 0, radius, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Glowing satellite node on orbit
         const nodeAngle = rIdx * 2.1;
         const nx = Math.cos(nodeAngle) * radius;
         const ny = Math.sin(nodeAngle) * radius;
         ctx.beginPath();
         ctx.fillStyle =
           hasPositions && !posPnl
-            ? 'rgba(251, 113, 133, 0.75)'
+            ? 'rgba(255, 46, 99, 0.78)'
             : rIdx % 2 === 0
-              ? 'rgba(52, 211, 153, 0.8)'
-              : 'rgba(103, 232, 249, 0.8)';
+              ? 'rgba(0, 245, 184, 0.82)'
+              : 'rgba(103, 232, 249, 0.82)';
         ctx.arc(nx, ny, rIdx === 0 ? 2.4 : 1.7, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
       });
 
-      // Drifting cosmic starfield
       for (const s of stars) {
         s.x = (s.x + s.vx + 1) % 1;
         s.y = (s.y + s.vy + 1) % 1;
@@ -383,7 +510,7 @@ export function ObsidianMobileWidget({
           s.hue === 'cyan'
             ? `rgba(103, 232, 249, ${alpha})`
             : s.hue === 'emerald'
-              ? `rgba(52, 211, 153, ${alpha})`
+              ? `rgba(0, 245, 184, ${alpha})`
               : s.hue === 'indigo'
                 ? `rgba(165, 180, 252, ${alpha * 0.85})`
                 : `rgba(241, 245, 249, ${alpha * 0.9})`;
@@ -400,7 +527,7 @@ export function ObsidianMobileWidget({
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
-  // Latest snapshot ref for spacecraft-HUD Floating PiP stream rendering
+  // Latest live snapshot for the Floating PiP Atomic Particle HUD
   const snapRef = useRef({
     totalEquityUsd,
     availableUsd,
@@ -424,7 +551,8 @@ export function ObsidianMobileWidget({
     rows: liveRows,
   };
 
-  // Upgraded Spacecraft-HUD Floating PiP Canvas (runs when user activates floating mini-window)
+  // ===== FLAGSHIP 640x360 ATOMIC-PARTICLE FLOATING PiP WIDGET ENGINE =====
+  // Strictly locks ctx.direction = 'ltr' so RTL Arabic pages NEVER clip or reverse numbers on Android/Desktop PiP!
   useEffect(() => {
     if (!pipActive) return;
     const canvas = pipCanvasRef.current;
@@ -432,152 +560,377 @@ export function ObsidianMobileWidget({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const W = canvas.width; // 640
+    const H = canvas.height; // 360
+    const heroCx = W * 0.5;
+    const heroCy = 104;
+
+    const POOL = 580;
+    const atoms = createAtomicPool(POOL, heroCx, heroCy, 200);
+    const bgStars = Array.from({ length: 54 }, (_, i) => ({
+      x: (i * 137.5) % W,
+      y: (i * 79.3) % H,
+      r: i % 5 === 0 ? 1.5 : 0.9,
+      phase: i * 0.61,
+      speed: 0.14 + (i % 4) * 0.06,
+    }));
+
+    let lastAtomicText = '';
+    let shock = 0.85;
     let rafId = 0;
     let tick = 0;
 
+    const assignPiPAtoms = (txt: string) => {
+      const pts = sampleAtomicGlyphPoints(txt, heroCx, heroCy, W - 120, 88, 4);
+      for (let i = 0; i < POOL; i++) {
+        const a = atoms[i];
+        if (i < pts.length) {
+          a.active = true;
+          a.tx = pts[i].x;
+          a.ty = pts[i].y;
+        } else {
+          a.active = false;
+        }
+      }
+      shock = 0.85;
+    };
+
     const drawPiPFrame = () => {
       tick += 1;
-      const W = canvas.width;
-      const H = canvas.height;
       const s = snapRef.current;
+      const hasPositions = s.rows.length > 0;
       const pnlPos = s.totalFloatingPnl >= 0;
 
-      // Deep space nebula backdrop
-      const grad = ctx.createRadialGradient(W * 0.28, H * 0.34, 10, W * 0.5, H * 0.5, W * 0.78);
-      grad.addColorStop(0, pnlPos ? '#072227' : '#250A17');
-      grad.addColorStop(0.55, '#050A16');
-      grad.addColorStop(1, '#020307');
-      ctx.fillStyle = grad;
+      // Cycle atomic sculpture gracefully every ~5.5 seconds between Floating PnL and Total Equity
+      const showEquityPhase = !hasPositions || Math.floor(tick / 320) % 2 === 1;
+      const atomicText = showEquityPhase
+        ? `$${s.totalEquityUsd.toFixed(2)}`
+        : `${pnlPos ? '+' : '-'}$${Math.abs(s.totalFloatingPnl).toFixed(2)}`;
+
+      if (atomicText !== lastAtomicText) {
+        lastAtomicText = atomicText;
+        assignPiPAtoms(atomicText);
+      }
+
+      if (shock > 0.005) shock *= 0.935;
+      else shock = 0;
+
+      const moodRgb = showEquityPhase
+        ? '56, 189, 248'
+        : pnlPos
+          ? '0, 245, 184'
+          : '255, 46, 99';
+
+      ctx.save();
+      // CRITICAL: Force LTR so Arabic <html dir="rtl"> NEVER pushes canvas text off the left edge or reverses +/- signs!
+      ctx.direction = 'ltr';
+      ctx.textBaseline = 'alphabetic';
+
+      // 1. Deep Obsidian Space Void + Dynamic Polarity Nebula
+      ctx.fillStyle = '#020307';
       ctx.fillRect(0, 0, W, H);
 
-      // Subtle starlight dust
-      for (let i = 0; i < 32; i++) {
-        const sx = (i * 97 + tick * 0.22) % W;
-        const sy = (i * 59) % H;
-        const a = 0.22 + 0.45 * Math.sin(tick * 0.05 + i);
-        ctx.fillStyle = i % 3 === 0 ? `rgba(52, 211, 153, ${a})` : `rgba(103, 232, 249, ${a})`;
+      const nebula = ctx.createRadialGradient(
+        heroCx,
+        heroCy,
+        14,
+        heroCx,
+        heroCy,
+        W * (0.58 + shock * 0.08)
+      );
+      nebula.addColorStop(0, `rgba(${moodRgb}, ${0.21 + shock * 0.12})`);
+      nebula.addColorStop(0.42, 'rgba(30, 27, 75, 0.22)');
+      nebula.addColorStop(1, 'rgba(2, 3, 7, 0)');
+      ctx.fillStyle = nebula;
+      ctx.fillRect(0, 0, W, H);
+
+      // 2. Rotating Cosmic Orbital Telemetry Rings behind the Atomic Sculpture
+      [78, 138, 214].forEach((radius, idx) => {
+        ctx.save();
+        ctx.translate(heroCx, heroCy);
+        ctx.rotate(tick * (idx % 2 === 0 ? 0.0022 : -0.0014) + idx * 1.2);
         ctx.beginPath();
-        ctx.arc(sx, sy, i % 5 === 0 ? 1.5 : 0.9, 0, Math.PI * 2);
+        ctx.strokeStyle =
+          idx === 0 ? `rgba(${moodRgb}, 0.20)` : 'rgba(148, 163, 184, 0.085)';
+        ctx.lineWidth = idx === 0 ? 1.15 : 0.8;
+        ctx.setLineDash(idx === 1 ? [5, 10] : []);
+        ctx.arc(0, 0, radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Orbiting satellite node
+        const na = idx * 2.1;
+        ctx.beginPath();
+        ctx.fillStyle = `rgba(${moodRgb}, 0.88)`;
+        ctx.arc(Math.cos(na) * radius, Math.sin(na) * radius, idx === 0 ? 2.4 : 1.7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      // 3. Shockwave Expansion Ring when atoms morph
+      if (shock > 0.025) {
+        const ringR = (1 - shock) * 230 + 28;
+        ctx.strokeStyle = `rgba(${moodRgb}, ${shock * 0.5})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(heroCx, heroCy, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // 4. Drifting Deep-Space Starfield
+      for (const st of bgStars) {
+        st.x = (st.x + st.speed) % W;
+        const a = 0.2 + 0.55 * (0.5 + 0.5 * Math.sin(tick * 0.04 + st.phase));
+        ctx.fillStyle = `rgba(186, 230, 253, ${a})`;
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2);
         ctx.fill();
       }
 
-      // Top telemetry hairline & status
-      ctx.font = '700 13px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#67E8F9';
-      ctx.fillText('ASTRAL OBSIDIAN HUD', 20, 28);
-
-      ctx.font = '600 11px "JetBrains Mono", monospace';
-      ctx.fillStyle = s.isRealMode ? '#34D399' : '#38BDF8';
-      const badgeText = s.serverAutopilotEnabled
-        ? '24/7 CLOUD · REAL'
-        : s.isRealMode
-          ? 'BINANCE REAL'
-          : 'VIRTUAL LIVE';
-      ctx.fillText(badgeText, W - ctx.measureText(badgeText).width - 20, 28);
-
-      // Right-side concentric orbital PnL gauge ring
-      const gx = W - 78;
-      const gy = 86;
-      const gr = 36;
+      // 5. Top Telemetry Header Bar (100% inside safe horizontal padding: 24px -> W - 24px)
+      ctx.textAlign = 'left';
       ctx.beginPath();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-      ctx.lineWidth = 4;
-      ctx.arc(gx, gy, gr, 0, Math.PI * 2);
-      ctx.stroke();
-
-      const avgProgress =
-        s.rows.length > 0
-          ? s.rows.reduce((sum, r) => sum + r.progress, 0) / s.rows.length
-          : 38;
-      ctx.beginPath();
-      ctx.strokeStyle = pnlPos ? '#34D399' : '#FB7185';
-      ctx.lineWidth = 4;
-      ctx.lineCap = 'round';
-      ctx.arc(
-        gx,
-        gy,
-        gr,
-        -Math.PI / 2,
-        -Math.PI / 2 + (Math.PI * 2 * Math.max(8, Math.min(100, avgProgress))) / 100
-      );
-      ctx.stroke();
-      ctx.lineCap = 'butt';
+      ctx.fillStyle = s.isRealMode ? '#00F5B8' : '#38BDF8';
+      ctx.arc(28, 25, 4, 0, Math.PI * 2);
+      ctx.fill();
 
       ctx.font = '700 13px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#F8FAFC';
-      const countLbl = `${s.rows.length} POS`;
-      ctx.fillText(countLbl, gx - ctx.measureText(countLbl).width / 2, gy + 4);
-
-      // Luminous Equity + Floating PnL readout
-      ctx.font = '700 38px "JetBrains Mono", monospace';
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillText(`$${s.totalEquityUsd.toFixed(2)}`, 20, 82);
-
-      ctx.font = '700 22px "JetBrains Mono", monospace';
-      ctx.fillStyle = pnlPos ? '#34D399' : '#FB7185';
-      ctx.fillText(
-        `${pnlPos ? '+' : '-'}$${Math.abs(s.totalFloatingPnl).toFixed(2)}`,
-        20,
-        114
-      );
+      ctx.fillStyle = '#E2E8F0';
+      ctx.fillText('ASTRAL OBSIDIAN', 40, 29);
 
       if (s.btcPrice > 0) {
+        ctx.textAlign = 'center';
         ctx.font = '600 12px "JetBrains Mono", monospace';
         ctx.fillStyle = s.btcChange >= 0 ? '#5EEAD4' : '#FDA4AF';
         ctx.fillText(
           `BTC $${formatPrice(s.btcPrice)} (${s.btcChange >= 0 ? '+' : ''}${s.btcChange.toFixed(1)}%)`,
-          145,
-          112
+          W * 0.52,
+          29
         );
       }
 
-      // Luminous hairline divider
-      const divGrad = ctx.createLinearGradient(20, 134, W - 20, 134);
-      divGrad.addColorStop(0, 'rgba(56, 189, 248, 0.05)');
-      divGrad.addColorStop(0.5, 'rgba(56, 189, 248, 0.35)');
-      divGrad.addColorStop(1, 'rgba(56, 189, 248, 0.05)');
-      ctx.strokeStyle = divGrad;
-      ctx.lineWidth = 1;
+      ctx.textAlign = 'right';
+      ctx.font = '700 12px "JetBrains Mono", monospace';
+      ctx.fillStyle = s.isRealMode ? '#00F5B8' : '#38BDF8';
+      const modeTag = s.serverAutopilotEnabled
+        ? '24/7 CLOUD · REAL'
+        : s.isRealMode
+          ? 'BINANCE REAL'
+          : 'VIRTUAL LIVE';
+      ctx.fillText(modeTag, W - 24, 29);
+
+      // 6. SPRING-PHYSICS ATOMIC PARTICLE SCULPTURE ("تجميع الذرات")
+      for (let i = 0; i < POOL; i++) {
+        const d = atoms[i];
+        if (d.active) {
+          const dx = d.tx - d.x;
+          const dy = d.ty - d.y;
+          d.vx = (d.vx + dx * 0.095) * 0.77;
+          d.vy = (d.vy + dy * 0.095) * 0.77;
+          d.x += d.vx;
+          d.y += d.vy;
+
+          const shimmer = 0.8 + 0.2 * Math.sin(tick * 0.09 + d.phase);
+          const jx = Math.cos(tick * 0.06 + d.phase) * (0.42 + shock * 2.1);
+          const jy = Math.sin(tick * 0.07 + d.phase) * (0.42 + shock * 2.1);
+
+          if (i % 5 === 0) {
+            ctx.fillStyle = `rgba(${moodRgb}, ${Math.min(1, shimmer)})`;
+          } else if (i % 7 === 0) {
+            ctx.fillStyle = `rgba(165, 180, 252, ${shimmer * 0.94})`;
+          } else {
+            ctx.fillStyle = `rgba(248, 250, 252, ${shimmer * 0.98})`;
+          }
+
+          ctx.beginPath();
+          ctx.arc(d.x + jx, d.y + jy, d.size + shock * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (i % 8 === 0 && shimmer > 0.86) {
+            ctx.fillStyle = `rgba(${moodRgb}, ${0.26 * shimmer})`;
+            ctx.beginPath();
+            ctx.arc(d.x + jx, d.y + jy, 4.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          // Orbiting ambient galaxy halo atoms
+          const ang = d.orbitAngle + tick * d.orbitSpeed;
+          const curve = 1 + 0.2 * Math.cos(ang * 4 - tick * 0.01);
+          const ox = heroCx + Math.cos(ang) * d.orbitRadius * curve;
+          const oy = heroCy + Math.sin(ang) * d.orbitRadius * 0.34 * curve;
+          d.x += (ox - d.x) * 0.065;
+          d.y += (oy - d.y) * 0.065;
+
+          const tw = 0.45 + 0.45 * Math.sin(tick * 0.055 + d.phase);
+          ctx.fillStyle =
+            i % 3 === 0
+              ? `rgba(${moodRgb}, ${0.34 * tw})`
+              : `rgba(165, 180, 252, ${0.22 * tw})`;
+          ctx.beginPath();
+          ctx.arc(d.x, d.y, 1.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 7. Crisp Centered Caption Directly Under Atomic Sculpture
+      ctx.textAlign = 'center';
+      ctx.font = '600 12px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#CBD5E1';
+      const subCaption = showEquityPhase
+        ? `TOTAL EQUITY  ·  FREE $${s.availableUsd.toFixed(2)}  ·  PNL ${pnlPos ? '+' : '-'}$${Math.abs(s.totalFloatingPnl).toFixed(2)}`
+        : `FLOATING PNL (${s.rows.length} OPEN)  ·  EQUITY $${s.totalEquityUsd.toFixed(2)}  ·  FREE $${s.availableUsd.toFixed(2)}`;
+      ctx.fillText(subCaption, heroCx, 174);
+
+      // Luminous hairline beam separator
+      const beam = ctx.createLinearGradient(24, 188, W - 24, 188);
+      beam.addColorStop(0, 'rgba(56, 189, 248, 0)');
+      beam.addColorStop(0.5, `rgba(${moodRgb}, 0.45)`);
+      beam.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.strokeStyle = beam;
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(20, 134);
-      ctx.lineTo(W - 20, 134);
+      ctx.moveTo(24, 188);
+      ctx.lineTo(W - 24, 188);
       ctx.stroke();
 
-      // Active positions with live progress rails
+      // 8. Obsidian Glass Active Positions Deck (Bottom Half: y = 200 -> 346, 100% Zero Clipping!)
       if (s.rows.length === 0) {
-        ctx.font = '500 13px "JetBrains Mono", monospace';
-        ctx.fillStyle = '#94A3B8';
+        drawRoundedRectPath(ctx, 24, 204, W - 48, 134, 18);
+        ctx.fillStyle = 'rgba(5, 11, 26, 0.72)';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Mini cosmic radar sweep inside empty card
+        const rx = W * 0.5;
+        const ry = 252;
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.28)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 20, 0, Math.PI * 2);
+        ctx.stroke();
+        const sweepA = (tick * 0.045) % (Math.PI * 2);
+        ctx.strokeStyle = '#00F5B8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx + Math.cos(sweepA) * 20, ry + Math.sin(sweepA) * 20);
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.font = '700 14px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#F8FAFC';
         ctx.fillText(
           s.autoEnabled || s.serverAutopilotEnabled
-            ? 'COSMIC RADAR HUNTING HIGH-CONVICTION SETUPS...'
+            ? 'COSMIC RADAR HUNTING HIGH-CONVICTION SETUPS'
             : 'NO OPEN POSITIONS · ENGINE STANDBY',
-          20,
-          178
+          W * 0.5,
+          298
+        );
+        ctx.font = '500 12px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#94A3B8';
+        ctx.fillText(
+          `AVAILABLE MARGIN: $${s.availableUsd.toFixed(2)} USDT`,
+          W * 0.5,
+          320
         );
       } else {
-        s.rows.slice(0, 3).forEach((row, idx) => {
-          const y = 160 + idx * 37;
-          const up = row.pnl >= 0;
-          ctx.font = '700 14px "JetBrains Mono", monospace';
-          ctx.fillStyle = '#F8FAFC';
-          ctx.fillText(
-            `${row.pos.symbol.replace('USDT', '')} ${row.pos.side} ${row.pos.leverage}x`,
-            20,
-            y
-          );
-          const rightTxt = `${up ? '+' : '-'}$${Math.abs(row.pnl).toFixed(2)} (${up ? '+' : ''}${row.roe.toFixed(1)}%)`;
-          ctx.fillStyle = up ? '#34D399' : '#FB7185';
-          ctx.fillText(rightTxt, W - ctx.measureText(rightTxt).width - 20, y);
+        const visibleRows = s.rows.slice(0, 3);
+        const cardGap = 9;
+        const totalAvailH = 144;
+        const cardH = Math.min(64, Math.floor((totalAvailH - cardGap * (visibleRows.length - 1)) / visibleRows.length));
 
-          // Micro progress rail underneath
-          const railW = W - 40;
-          ctx.fillStyle = 'rgba(255,255,255,0.09)';
-          ctx.fillRect(20, y + 7, railW, 3);
-          ctx.fillStyle = up ? '#34D399' : '#FB7185';
-          ctx.fillRect(20, y + 7, (railW * Math.max(4, Math.min(100, row.progress))) / 100, 3);
+        visibleRows.forEach((row, idx) => {
+          const cardX = 24;
+          const cardY = 202 + idx * (cardH + cardGap);
+          const cardW = W - 48;
+          const up = row.pnl >= 0;
+          const accent = up ? '#00F5B8' : '#FF2E63';
+          const accentSoft = up ? 'rgba(0, 245, 184, 0.28)' : 'rgba(255, 46, 99, 0.28)';
+
+          drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 14);
+          ctx.fillStyle = 'rgba(5, 11, 26, 0.78)';
+          ctx.fill();
+          ctx.strokeStyle = accentSoft;
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+
+          // Left glowing vertical polarity accent strip
+          drawRoundedRectPath(ctx, cardX + 2, cardY + 8, 3.5, cardH - 16, 2);
+          ctx.fillStyle = accent;
+          ctx.fill();
+
+          const midY = cardY + (cardH >= 54 ? 26 : 20);
+          const subY = cardY + (cardH >= 54 ? 43 : 35);
+
+          // Left Column: Symbol + Direction + Leverage
+          ctx.textAlign = 'left';
+          ctx.font = '700 15px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#FFFFFF';
+          const coinName = row.pos.symbol.replace('USDT', '');
+          ctx.fillText(coinName, cardX + 16, midY);
+
+          const nameW = ctx.measureText(coinName).width;
+          ctx.font = '700 12px "JetBrains Mono", monospace';
+          ctx.fillStyle = row.pos.side === 'LONG' ? '#00F5B8' : '#FB7185';
+          ctx.fillText(`${row.pos.side} ${row.pos.leverage}x`, cardX + 24 + nameW, midY);
+
+          // Sub-line left: Entry -> Live Price + BE Shield
+          ctx.font = '500 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#94A3B8';
+          const priceStr = `$${formatPrice(row.pos.entryPrice)} -> $${formatPrice(row.livePrice)}`;
+          ctx.fillText(priceStr, cardX + 16, subY);
+
+          if (row.beSecured) {
+            const pW = ctx.measureText(priceStr).width;
+            ctx.fillStyle = '#38BDF8';
+            ctx.font = '700 11px "JetBrains Mono", monospace';
+            ctx.fillText(' · BE SHIELD', cardX + 20 + pW, subY);
+          }
+
+          // Right Column: Live Floating PnL + ROE% (strictly right-aligned inside card!)
+          ctx.textAlign = 'right';
+          ctx.font = '700 16px "JetBrains Mono", monospace';
+          ctx.fillStyle = accent;
+          ctx.fillText(
+            `${up ? '+' : '-'}$${Math.abs(row.pnl).toFixed(2)}`,
+            cardX + cardW - 16,
+            midY
+          );
+
+          ctx.font = '600 11px "JetBrains Mono", monospace';
+          ctx.fillStyle = up ? 'rgba(52, 211, 153, 0.92)' : 'rgba(251, 113, 133, 0.92)';
+          ctx.fillText(
+            `${up ? '+' : ''}${row.roe.toFixed(1)}%  ·  TP $${formatPrice(row.pos.takeProfit)}`,
+            cardX + cardW - 16,
+            subY
+          );
+
+          // Bottom luminous progress rail inside each card (SL -> TP)
+          const railX = cardX + 16;
+          const railY = cardY + cardH - 8;
+          const railW = cardW - 32;
+          drawRoundedRectPath(ctx, railX, railY, railW, 3.5, 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+          ctx.fill();
+
+          const fillW = Math.max(8, (railW * Math.max(4, Math.min(100, row.progress))) / 100);
+          const railGrad = ctx.createLinearGradient(railX, railY, railX + fillW, railY);
+          if (up) {
+            railGrad.addColorStop(0, '#38BDF8');
+            railGrad.addColorStop(1, '#00F5B8');
+          } else {
+            railGrad.addColorStop(0, '#FF2E63');
+            railGrad.addColorStop(1, '#F59E0B');
+          }
+          drawRoundedRectPath(ctx, railX, railY, fillW, 3.5, 2);
+          ctx.fillStyle = railGrad;
+          ctx.fill();
         });
       }
 
+      ctx.restore();
       rafId = window.requestAnimationFrame(drawPiPFrame);
     };
 
@@ -608,7 +961,7 @@ export function ObsidianMobileWidget({
       }
 
       setPipActive(true);
-      const stream = canvas.captureStream(15);
+      const stream = canvas.captureStream(30);
       video.srcObject = stream;
       await video.play();
       await video.requestPictureInPicture();
@@ -631,7 +984,7 @@ export function ObsidianMobileWidget({
   const botIsRunning = autoEnabled || serverAutopilotEnabled;
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-[#020307] text-slate-100 overflow-hidden select-none">
+    <div className="fixed inset-0 z-40 flex flex-col bg-transparent text-slate-100 overflow-hidden select-none">
       {/* Living 60fps Cosmic Obsidian Backdrop Canvas */}
       <canvas
         ref={bgCanvasRef}
@@ -639,11 +992,11 @@ export function ObsidianMobileWidget({
         className="fixed inset-0 w-full h-full pointer-events-none"
       />
 
-      {/* Offscreen Canvas + Video for Spacecraft-HUD Floating PiP */}
-      <canvas ref={pipCanvasRef} width={480} height={270} className="hidden" />
+      {/* High-Definition 640x360 Offscreen Canvas + Video strictly for Atomic-Particle Floating PiP HUD */}
+      <canvas ref={pipCanvasRef} width={640} height={360} className="hidden" />
       <video ref={pipVideoRef} muted playsInline className="hidden" />
 
-      {/* Minimal Top Telemetry Strip (Zero Clutter) */}
+      {/* Minimal Top Telemetry Strip */}
       <header className="relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="relative flex h-2.5 w-2.5 shrink-0">
@@ -701,10 +1054,10 @@ export function ObsidianMobileWidget({
         )}
       </header>
 
-      {/* Scrollable Living Cosmic Body — Single Column on Mobile, Balanced 2-Column Command View on Desktop */}
+      {/* Scrollable Living Cosmic Body */}
       <main className="relative z-10 flex-1 overflow-y-auto px-4 sm:px-6 pb-28">
         <div className="w-full max-w-5xl mx-auto min-h-full flex flex-col lg:grid lg:grid-cols-12 lg:items-center gap-6 lg:gap-8 py-3 sm:py-6">
-          {/* LEFT / TOP: Centerpiece Starlight Dot-Matrix Beacon + Clean Unboxed Telemetry */}
+          {/* LEFT / TOP: True Spring-Physics Atomic Particle Sculpture + Unboxed Telemetry */}
           <section className="lg:col-span-5 flex flex-col items-center text-center space-y-3">
             <button
               type="button"
@@ -713,14 +1066,14 @@ export function ObsidianMobileWidget({
                   prev === 'AUTO' ? 'EQUITY' : prev === 'EQUITY' ? 'PNL' : 'AUTO'
                 )
               }
-              className="w-full max-w-[360px] cursor-pointer group focus:outline-none"
+              className="w-full max-w-[380px] cursor-pointer focus:outline-none"
               title={
                 lang === 'ar'
-                  ? 'اضغط للتبديل بين الربح العائم وإجمالي الرصيد'
-                  : 'Tap to switch between Floating PnL and Total Equity'
+                  ? 'اضغط لإعادة تجميع الذرات بين الربح العائم وإجمالي الرصيد'
+                  : 'Tap to morph atomic particles between Floating PnL and Total Equity'
               }
             >
-              <StarlightMatrixBeacon text={heroMatrixText} tone={heroTone} />
+              <AtomicSculptureBeacon text={heroMatrixText} tone={heroTone} />
             </button>
 
             <div className="space-y-1.5">
@@ -734,7 +1087,6 @@ export function ObsidianMobileWidget({
                     : 'Live Total Vault Equity'}
               </div>
 
-              {/* Clean unboxed typographic telemetry separated by hairline dots */}
               <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs font-mono-num text-slate-400">
                 <span>
                   {lang === 'ar' ? 'الرصيد' : 'Equity'}{' '}
@@ -771,7 +1123,7 @@ export function ObsidianMobileWidget({
             )}
           </section>
 
-          {/* RIGHT / BOTTOM: Orbital Active Positions Deck (with 48x48 SVG Target-Lock Rings) */}
+          {/* RIGHT / BOTTOM: Orbital Active Positions Deck */}
           <section className="lg:col-span-7 w-full max-w-xl lg:max-w-none mx-auto space-y-3">
             {liveRows.length === 0 ? (
               <div className="relative overflow-hidden rounded-3xl bg-[#050B1A]/55 backdrop-blur-md border border-cyan-300/15 px-6 py-8 text-center space-y-3 shadow-[0_24px_60px_-28px_rgba(34,211,238,0.28)]">
@@ -805,16 +1157,10 @@ export function ObsidianMobileWidget({
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
-                {liveRows.map(({ pos, livePrice, pnl, roe, progress, tk }) => {
+                {liveRows.map(({ pos, livePrice, pnl, roe, progress, beSecured, tk }) => {
                   const up = pnl >= 0;
                   const isLong = pos.side === 'LONG';
-                  const beSecured =
-                    pos.stopLoss > 0 &&
-                    (isLong
-                      ? pos.stopLoss >= pos.entryPrice * 0.9999
-                      : pos.stopLoss <= pos.entryPrice * 1.0001);
 
-                  // SVG Orbital Target-Lock Ring geometry
                   const ringSize = 48;
                   const stroke = 2.75;
                   const radius = (ringSize - stroke * 2) / 2;
@@ -837,7 +1183,6 @@ export function ObsidianMobileWidget({
                       )}
 
                       <div className="flex items-center justify-between gap-2.5">
-                        {/* Left: SVG Orbital Ring + Coin Symbol + Live Price */}
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
                             <svg
@@ -860,7 +1205,7 @@ export function ObsidianMobileWidget({
                                 cy={ringSize / 2}
                                 r={radius}
                                 fill="none"
-                                stroke={up ? '#34D399' : '#FB7185'}
+                                stroke={up ? '#00F5B8' : '#FF2E63'}
                                 strokeWidth={stroke}
                                 strokeLinecap="round"
                                 strokeDasharray={circumference}
@@ -909,7 +1254,6 @@ export function ObsidianMobileWidget({
                           </div>
                         </div>
 
-                        {/* Right: Live PnL / ROE + 44x44 Thumb-Safe Close Button */}
                         <div className="flex items-center gap-2 shrink-0">
                           <div dir="ltr" className="text-end font-mono-num">
                             <div
@@ -946,7 +1290,6 @@ export function ObsidianMobileWidget({
                         </div>
                       </div>
 
-                      {/* Hairline SL / BE Shield -> TP Telemetry & Progress Rail */}
                       <div className="space-y-1.5">
                         <div
                           dir="ltr"
@@ -986,7 +1329,7 @@ export function ObsidianMobileWidget({
         </div>
       </main>
 
-      {/* Ergonomic Bottom Thumb-Zone Frosted Obsidian Dock (44px+ Touch Targets) */}
+      {/* Ergonomic Bottom Thumb-Zone Frosted Obsidian Dock */}
       <nav
         aria-label={lang === 'ar' ? 'تحكم ويدجت أوبسيدن' : 'Obsidian Widget Controls'}
         className="fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.9rem,env(safe-area-inset-bottom))] pt-2 pointer-events-none"
