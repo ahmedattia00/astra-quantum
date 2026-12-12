@@ -1,0 +1,6 @@
+{
+  "name": "Astral Quant — Crypto Automated Edge Terminal",
+  "description": "Space-grade Wall Street quantitative crypto terminal with live exchange feeds, inception historical cycle analytics, multi-timeframe Spot & Futures leverage forecasting, automated passive income engine, and web-grounded AI market intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

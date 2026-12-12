@@ -1,0 +1,261 @@
+import type { Lang } from '../types/market';
+
+export const DICT = {
+  ar: {
+    brand: 'أسترال كوانت',
+    navTerminal: 'المرصد الحي',
+    navInception: 'الدورات والتاريخ',
+    navResearch: 'استخبارات الشبكة',
+    navVault: 'محرك الدخل السلبي',
+    ctaStartAuto: 'تشغيل الأتمتة الحية',
+    ctaStopAuto: 'إيقاف الأتمتة الحية',
+    searchPairPlaceholder: 'ابحث عن أي عملة (مثل SOL, PEPE, RENDER)...',
+    spot: 'سبوت',
+    futures: 'فيوتشر',
+    liveFeed: 'بث مباشر',
+    price24h: 'التغير 24س',
+    high24h: 'أعلى 24س',
+    low24h: 'أدنى 24س',
+    vol24h: 'حجم 24س',
+    funding8h: 'تمويل 8س',
+    openInterest: 'العقود المفتوحة',
+    orderBook: 'دفتر الأوامر العميق',
+    liveTape: 'شريط الصفقات الحي',
+    watchlist: 'مصفوفة الأسواق الحية',
+    bidDepth: 'سيولة الشراء',
+    askDepth: 'سيولة البيع',
+    imbalance: 'توازن السيولة',
+    spread: 'الفارق السعري',
+    quantEngine: 'محرك التنبؤ الكمي والرافعة الذكية',
+    conviction: 'درجة اليقين الكمي',
+    recommendedLeverage: 'الرافعة المثلى المحسوبة',
+    maxSafeLeverage: 'الحد الآمن للرافعة',
+    kellySize: 'حجم كيلي الأمثل',
+    marketRegime: 'نظام السوق الحالي',
+    hurstExponent: 'معامل هيرست',
+    dominantCycle: 'الدورة الزمنية المهيمنة',
+    nextInflection: 'الانعطاف الزمني القادم',
+    structure: 'هيكل السوق',
+    executionBlueprint: 'مخطط التنفيذ المعاير بالسيولة',
+    entryZone: 'نقطة الدخول',
+    stopLoss: 'وقف الخسارة (ATR)',
+    tp1: 'الهدف 1',
+    tp2: 'الهدف 2',
+    tp3: 'الهدف 3',
+    liquidation: 'سعر التصفية المعزول',
+    riskReward: 'العائد للمخاطرة',
+    executeLong: 'تنفيذ شراء آلي',
+    executeShort: 'تنفيذ بيع على المكشوف',
+    executeSpotBuy: 'شراء سبوت فوري',
+    radarTitle: 'رادار التوافق السداسي (الزمن والسعر)',
+    bars: 'شمعة',
+    trend: 'الاتجاه الهيكلي',
+    momentum: 'زخم التسارع',
+    orderflow: 'تدفق السيولة',
+    volatility: 'نظام التقلب',
+    cycle: 'الطور الزمني',
+    structureAxis: 'كسر الهيكل',
+    inceptionTitle: 'دراسة التاريخ الكامل منذ النشأة والاختبار العكسي',
+    inceptionSubtitle: 'تحليل الدورات التاريخية اللوغاريتمية، الموسمية الشهرية، واختبار الاستراتيجية المؤتمتة على البيانات الحقيقية.',
+    sinceYear: 'البيانات منذ عام',
+    athLabel: 'القمة التاريخية',
+    atlLabel: 'القاع التاريخي',
+    monthsAnalyzed: 'الأشهر المدروسة',
+    seasonalityTitle: 'خريطة الموسمية التاريخية (متوسط العائد ونسبة النجاح شهرياً)',
+    backtestTitle: 'محاكي الاختبار العكسي الكمي (Walk-Forward Backtest)',
+    runBacktest: 'تشغيل الاختبار العكسي',
+    initialCapital: 'رأس المال المبدئي',
+    maxLevCap: 'سقف الرافعة عند اليقين',
+    finalEquity: 'الرصيد النهائي',
+    totalReturn: 'العائد الإجمالي',
+    buyHold: 'عائد الشراء والاحتفاظ',
+    alphaEdge: 'حافة التفوق (Alpha)',
+    winRate: 'نسبة الصفقات الرابحة',
+    maxDrawdown: 'أقصى تراجع',
+    sharpeRatio: 'نسبة شارب',
+    profitFactor: 'معامل الربح',
+    liquidations: 'حالات التصفية',
+    researchTitle: 'محرك البحث العميق في الشبكة العنكبوتية والبيانات المؤسسية',
+    researchSubtitle: 'بحث حي مدعوم بالويب لرصد تدفقات الصناديق، السيولة الكلية، نشاط الحيتان، وتشابهات الدورات التاريخية لأي عملة وفريم.',
+    runDeepResearch: 'تشغيل المسح العميق الآن',
+    scanningWeb: 'جارٍ مسح الشبكة والبيانات المؤسسية...',
+    customFocusPlaceholder: 'أضف سؤالاً محدداً للمحلل الكمي (اختياري، مثل: تأثير معدلات التمويل أو السيولة القادمة)...',
+    sourcesTitle: 'المصادر الحية المستخرجة من الشبكة',
+    vaultTitle: 'خزينة الدخل السلبي المؤتمت وإدارة المخاطر',
+    vaultSubtitle: 'محرك تداول تجريبي حي مرتبط بالأسعار الحقيقية ينفذ الصفقات تلقائياً عند تحقق اليقين الكمي مع درع حماية ضد التصفية.',
+    paperNotice: 'بيئة تنفيذ محاكاة حية بالأسعار الحقيقية لحماية رأس مالك وتجربة الاستراتيجية قبل الربط الفعلي.',
+    vaultBalance: 'الرصيد المتاح',
+    totalEquity: 'إجمالي قيمة المحفظة',
+    unrealizedPnl: 'الأرباح العائمة',
+    realizedPnl: 'الأرباح المحققة',
+    openPositions: 'المراكز المفتوحة الحية',
+    closedHistory: 'سجل المعاملات المغلقة',
+    closePosition: 'إغلاق فوري',
+    resetVault: 'إعادة ضبط المحفظة',
+    strategyRules: 'قواعد المحرك المؤتمت',
+    minConviction: 'أدنى يقين للدخول الآلي',
+    riskPerTrade: 'نسبة الهامش لكل صفقة',
+    allowFutures: 'تفعيل الفيوتشر والرافعة التكيفية',
+    allowShorts: 'السماح بالبيع على المكشوف (Short)',
+    activeStrategy: 'نمط الاستراتيجية المؤتمتة',
+    stratConfluence: 'التوافق الكمي التكيفي (سبوت + فيوتشر)',
+    stratFunding: 'حصاد التمويل والتوازن السعري',
+    stratCycle: 'قناص انعطاف الدورات الزمنية',
+    noOpenPositions: 'لا توجد مراكز مفتوحة حالياً. فعّل الأتمتة الحية أو نفّذ صفقة فورية من المرصد.',
+    noClosedTrades: 'سجل الصفقات فارغ. ستظهر هنا جميع المعاملات المغلقة مع عائدها الصافي.',
+    showProjection: 'إسقاط المسار المستقبلي',
+    showEmas: 'متوسطات EMA',
+    monthsShort: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'],
+  },
+  en: {
+    brand: 'ASTRAL QUANT',
+    navTerminal: 'Live Terminal',
+    navInception: 'Inception & Backtest',
+    navResearch: 'Deep Web Quant',
+    navVault: 'Passive Engine',
+    ctaStartAuto: 'Start Auto Engine',
+    ctaStopAuto: 'Stop Auto Engine',
+    searchPairPlaceholder: 'Search any pair (e.g. SOL, PEPE, RENDER)...',
+    spot: 'Spot',
+    futures: 'Futures',
+    liveFeed: 'Live Feed',
+    price24h: '24h Change',
+    high24h: '24h High',
+    low24h: '24h Low',
+    vol24h: '24h Volume',
+    funding8h: '8h Funding',
+    openInterest: 'Open Interest',
+    orderBook: 'Order Book Depth',
+    liveTape: 'Live Trade Tape',
+    watchlist: 'Live Markets Matrix',
+    bidDepth: 'Bid Liquidity',
+    askDepth: 'Ask Liquidity',
+    imbalance: 'Book Imbalance',
+    spread: 'Spread',
+    quantEngine: 'Quantitative Conviction & Leverage Engine',
+    conviction: 'Quant Conviction',
+    recommendedLeverage: 'Optimal Leverage',
+    maxSafeLeverage: 'Safe Leverage Ceiling',
+    kellySize: 'Kelly Sizing',
+    marketRegime: 'Market Regime',
+    hurstExponent: 'Hurst Exponent',
+    dominantCycle: 'Dominant Time Cycle',
+    nextInflection: 'Next Cycle Inflection',
+    structure: 'Market Structure',
+    executionBlueprint: 'Volatility-Calibrated Execution Blueprint',
+    entryZone: 'Entry Trigger',
+    stopLoss: 'Stop Loss (ATR)',
+    tp1: 'Target 1',
+    tp2: 'Target 2',
+    tp3: 'Target 3',
+    liquidation: 'Isolated Liquidation',
+    riskReward: 'Risk / Reward',
+    executeLong: 'Execute Long',
+    executeShort: 'Execute Short',
+    executeSpotBuy: 'Buy Spot Now',
+    radarTitle: '6-Axis Time-Price Confluence Radar',
+    bars: 'bars',
+    trend: 'Trend Structure',
+    momentum: 'Momentum Impulse',
+    orderflow: 'Orderflow Delta',
+    volatility: 'Volatility Regime',
+    cycle: 'Cycle Phase',
+    structureAxis: 'Structure Break',
+    inceptionTitle: 'Inception Historical Archive & Walk-Forward Backtest',
+    inceptionSubtitle: 'Study logarithmic cycles since inception, monthly seasonality anomalies, and empirical strategy backtests on real candles.',
+    sinceYear: 'Data Since',
+    athLabel: 'All-Time High',
+    atlLabel: 'All-Time Low',
+    monthsAnalyzed: 'Months Studied',
+    seasonalityTitle: 'Historical Monthly Seasonality Matrix (Avg Return & Win Rate)',
+    backtestTitle: 'Quantitative Walk-Forward Backtester',
+    runBacktest: 'Run Backtest',
+    initialCapital: 'Starting Capital',
+    maxLevCap: 'Max Conviction Leverage',
+    finalEquity: 'Final Equity',
+    totalReturn: 'Total Return',
+    buyHold: 'Buy & Hold Benchmark',
+    alphaEdge: 'Net Alpha Edge',
+    winRate: 'Win Rate',
+    maxDrawdown: 'Max Drawdown',
+    sharpeRatio: 'Sharpe Ratio',
+    profitFactor: 'Profit Factor',
+    liquidations: 'Liquidations',
+    researchTitle: 'Deep Web Institutional & On-Chain Intelligence',
+    researchSubtitle: 'Live web-grounded quantitative synthesis tracking ETF flows, macro liquidity, whale positioning, and historical cycle analogs.',
+    runDeepResearch: 'Run Deep Web Scan',
+    scanningWeb: 'Scanning institutional feeds & live web...',
+    customFocusPlaceholder: 'Add a specific focus for the quant strategist (optional, e.g. funding arbitrage or macro liquidity)...',
+    sourcesTitle: 'Verified Live Web Sources',
+    vaultTitle: 'Automated Passive Income Paper Vault',
+    vaultSubtitle: 'Real-time price-linked automated paper engine executing high-conviction Spot & Futures trades with isolated liquidation shielding.',
+    paperNotice: 'Live-price paper execution sandbox to validate automated strategies safely without exposing real exchange funds.',
+    vaultBalance: 'Available Margin',
+    totalEquity: 'Total Portfolio Equity',
+    unrealizedPnl: 'Unrealized PnL',
+    realizedPnl: 'Realized PnL',
+    openPositions: 'Active Live Positions',
+    closedHistory: 'Closed Execution Ledger',
+    closePosition: 'Close Now',
+    resetVault: 'Reset Vault',
+    strategyRules: 'Automation Parameters',
+    minConviction: 'Min Auto-Entry Conviction',
+    riskPerTrade: 'Margin Allocation / Trade',
+    allowFutures: 'Enable Adaptive Futures Leverage',
+    allowShorts: 'Enable Short Selling',
+    activeStrategy: 'Automated Edge Profile',
+    stratConfluence: 'Adaptive Quant Confluence (Spot + Futures)',
+    stratFunding: 'Funding Carry & Mean-Reversion Harvest',
+    stratCycle: 'Time-Price Cycle Inflection Sniper',
+    noOpenPositions: 'No open positions yet. Enable the Auto Engine or execute manually from the Live Terminal.',
+    noClosedTrades: 'Execution ledger is empty. Closed automated and manual trades will record here.',
+    showProjection: 'Forward Trajectory Cone',
+    showEmas: 'EMA Ribbon',
+    monthsShort: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+  },
+} as const;
+
+export function tDict(lang: Lang) {
+  return DICT[lang];
+}
+
+export function formatPrice(price: number): string {
+  if (!Number.isFinite(price) || price === 0) return '0.00';
+  if (price >= 1000) {
+    return price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  if (price >= 1) {
+    return price.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 4 });
+  }
+  if (price >= 0.01) {
+    return price.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 5 });
+  }
+  return price.toLocaleString('en-US', { minimumFractionDigits: 6, maximumFractionDigits: 8 });
+}
+
+export function getChartPriceFormat(price: number): {
+  type: 'price';
+  precision: number;
+  minMove: number;
+} {
+  const abs = Math.abs(price);
+  if (!Number.isFinite(abs) || abs <= 0) {
+    return { type: 'price', precision: 2, minMove: 0.01 };
+  }
+  if (abs >= 1000) return { type: 'price', precision: 2, minMove: 0.01 };
+  if (abs >= 10) return { type: 'price', precision: 3, minMove: 0.001 };
+  if (abs >= 1) return { type: 'price', precision: 4, minMove: 0.0001 };
+  if (abs >= 0.05) return { type: 'price', precision: 5, minMove: 0.00001 };
+  if (abs >= 0.001) return { type: 'price', precision: 6, minMove: 0.000001 };
+  return { type: 'price', precision: 8, minMove: 0.00000001 };
+}
+
+export function formatCompactUsd(value: number): string {
+  if (!Number.isFinite(value)) return '$0';
+  const abs = Math.abs(value);
+  const sign = value < 0 ? '-' : '';
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(2)}`;
+}
