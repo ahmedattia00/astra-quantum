@@ -7,7 +7,9 @@ import {
   Minimize2,
   Orbit,
   Pause,
+  PictureInPicture2,
   Play,
+  SlidersHorizontal,
   Sparkles,
   Volume2,
   VolumeX,
@@ -35,6 +37,7 @@ interface ObsidianTheaterModeProps {
   onSelectSymbol: (sym: string) => void;
   onClosePosition: (id: string, reason?: string) => void;
   onToggleAuto: () => void;
+  onOpenMobileWidget?: () => void;
   onExit: () => void;
 }
 
@@ -132,6 +135,7 @@ export function ObsidianTheaterMode({
   onSelectSymbol,
   onClosePosition,
   onToggleAuto,
+  onOpenMobileWidget,
   onExit,
 }: ObsidianTheaterModeProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -141,6 +145,7 @@ export function ObsidianTheaterMode({
   const [showCosmosBubbles, setShowCosmosBubbles] = useState<boolean>(true);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => cosmosAudio.isEnabled());
   const [flyToRequest, setFlyToRequest] = useState<FlyToRequest | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
   // Cleanly fade out ambient space drone when exiting Obsidian Mode
   useEffect(() => {
@@ -634,186 +639,254 @@ export function ObsidianTheaterMode({
         className="pointer-events-none absolute inset-0 z-[8] w-full h-full"
       />
 
-      {/* Layer 3 (z-20): Minimal Floating Top Bar (Zero opaque bricks — pure floating controls over stars) */}
-      <div className="relative z-20 px-4 lg:px-8 pt-3.5 pb-1.5 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs font-mono-num">
-          <span className="flex items-center gap-2 text-sm font-bold text-white tracking-tight">
-            <Sparkles className="w-4 h-4 text-cyan-300" />
-            <span>{lang === 'ar' ? 'أسترال أوبسيدن' : 'ASTRAL OBSIDIAN'}</span>
-          </span>
-          <span className="text-slate-500" aria-hidden="true">·</span>
-          <span className={isRealMode ? 'text-emerald-300 font-semibold' : 'text-cyan-300'}>
-            {isRealMode
-              ? lang === 'ar'
-                ? 'حقيقي (Binance Mainnet)'
-                : 'REAL Binance Mainnet'
-              : lang === 'ar'
-                ? 'افتراضي حي'
-                : 'Virtual Live'}
-          </span>
-          <span className="text-slate-500 hidden sm:inline" aria-hidden="true">·</span>
-          <span className="text-slate-200 hidden sm:inline">
-            {lang === 'ar' ? 'الرصيد:' : 'Balance:'}{' '}
-            <strong dir="ltr" className="text-white inline-block">
+      {/* Layer 3 (z-20): Clean Uncluttered Top Bar (Single crisp row on mobile, full controls on desktop) */}
+      <div className="relative z-20 px-3 sm:px-4 lg:px-8 pt-[max(0.75rem,env(safe-area-inset-top))] pb-1.5 flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-mono-num min-w-0">
+            <span className="flex items-center gap-1.5 text-sm font-bold text-white tracking-tight whitespace-nowrap">
+              <Sparkles className="w-4 h-4 text-cyan-300 shrink-0" />
+              <span>{lang === 'ar' ? 'أوبسيدن' : 'OBSIDIAN'}</span>
+            </span>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <strong dir="ltr" className="text-white text-xs sm:text-sm whitespace-nowrap">
               ${totalEquityUsd.toFixed(2)}
             </strong>
-          </span>
-          <span className="text-slate-500 hidden md:inline" aria-hidden="true">·</span>
-          <span className="text-slate-200 hidden md:inline">
-            {lang === 'ar' ? 'العائم:' : 'PnL:'}{' '}
-            <strong
+            <span
               dir="ltr"
-              className={`inline-block ${totalFloatingPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}
-            >
-              {totalFloatingPnl >= 0 ? '+' : '-'}${Math.abs(totalFloatingPnl).toFixed(2)}
-            </strong>
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {/* Dynamic Particle Sculpture Mode Selector */}
-          <div className="flex items-center bg-slate-950/35 backdrop-blur-md p-0.5 rounded-lg border border-white/12 text-[11px]">
-            <button
-              type="button"
-              onClick={() => {
-                setAutoCycle(false);
-                setFocusMode('BALANCE');
-              }}
-              className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                focusMode === 'BALANCE'
-                  ? 'bg-cyan-400/20 text-cyan-200 font-semibold'
-                  : 'text-slate-300 hover:text-white'
+              className={`hidden sm:inline text-xs font-semibold whitespace-nowrap ${
+                totalFloatingPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'
               }`}
             >
-              {lang === 'ar' ? 'الرصيد' : 'Balance'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAutoCycle(false);
-                setFocusMode('PNL');
-              }}
-              className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                focusMode === 'PNL'
-                  ? 'bg-emerald-400/20 text-emerald-200 font-semibold'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              {lang === 'ar' ? 'الربح العائم' : 'Live PnL'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setAutoCycle((v) => !v)}
-              className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                autoCycle
-                  ? 'bg-indigo-400/25 text-indigo-200 font-medium'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              {lang === 'ar' ? 'تدوير تلقائي' : 'Auto'}
-            </button>
+              ({totalFloatingPnl >= 0 ? '+' : '-'}${Math.abs(totalFloatingPnl).toFixed(2)})
+            </span>
+            <span className="hidden lg:inline text-slate-500" aria-hidden="true">·</span>
+            <span className={`hidden lg:inline ${isRealMode ? 'text-emerald-300 font-semibold' : 'text-cyan-300'}`}>
+              {isRealMode ? 'Binance Mainnet' : lang === 'ar' ? 'افتراضي حي' : 'Virtual Live'}
+            </span>
           </div>
 
-          {/* Toggle Live Cosmic Crypto Constellation Bubbles */}
-          <button
-            type="button"
-            onClick={() => setShowCosmosBubbles((v) => !v)}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
-              showCosmosBubbles
-                ? 'border-sky-400/45 bg-sky-500/16 text-sky-100'
-                : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
-            }`}
-            title={
-              lang === 'ar'
-                ? 'إظهار/إخفاء بابلز العملات الحية والربط القطاعي الفلكي'
-                : 'Toggle Live Crypto Sector Constellation Bubbles'
-            }
-          >
-            <Orbit className="w-3.5 h-3.5 text-sky-300" />
-            <span>{lang === 'ar' ? 'كوكبة العملات' : 'Cosmos Bubbles'}</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Compact Mobile Controls Drawer Trigger */}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              className={`lg:hidden min-h-[38px] min-w-[38px] px-2.5 rounded-lg text-xs font-medium backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer ${
+                mobileMenuOpen
+                  ? 'border-cyan-400/50 bg-cyan-500/20 text-white'
+                  : 'border-white/15 bg-slate-950/45 text-slate-200'
+              }`}
+              aria-label="Toggle Obsidian Controls"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-300" />
+            </button>
 
-          {/* Toggle All Open Trades Transparent Forecast Charts */}
-          <button
-            type="button"
-            onClick={handleToggleAllTradeCharts}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
-              openChartSymbols.length > 0
-                ? 'border-cyan-400/45 bg-cyan-500/16 text-cyan-100'
-                : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
-            }`}
-          >
-            {openChartSymbols.length > 1 ? (
-              <Layers className="w-3.5 h-3.5 text-cyan-300" />
-            ) : (
-              <CandlestickChart className="w-3.5 h-3.5 text-cyan-300" />
+            {/* Direct Obsidian Mobile / Floating PiP Widget Button */}
+            {onOpenMobileWidget && (
+              <button
+                type="button"
+                onClick={onOpenMobileWidget}
+                className="min-h-[38px] lg:min-h-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border border-cyan-400/35 bg-cyan-500/12 hover:bg-cyan-500/22 text-cyan-100 transition-colors cursor-pointer whitespace-nowrap"
+                title={lang === 'ar' ? 'فتح ويدجت أوبسيدن الحي / العائم للموبايل' : 'Open Obsidian Live / Floating PiP Widget'}
+              >
+                <PictureInPicture2 className="w-3.5 h-3.5 text-cyan-300" />
+                <span className="hidden sm:inline">{lang === 'ar' ? 'ويدجت' : 'Widget'}</span>
+              </button>
             )}
-            <span>
-              {openChartSymbols.length > 0
-                ? lang === 'ar'
-                  ? `إخفاء الشارتات (${openChartSymbols.length})`
-                  : `Hide Charts (${openChartSymbols.length})`
-                : lang === 'ar'
-                  ? `شارتات الصفقات (${positions.length || 1})`
-                  : `Trade Charts (${positions.length || 1})`}
-            </span>
-          </button>
 
-          {/* Interactive Cinematic Cosmic Soundtrack & Live Motion-Reactive Musical FX */}
-          <button
-            type="button"
-            onClick={() => setSoundEnabled(cosmosAudio.setEnabled(!soundEnabled))}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
-              soundEnabled
-                ? 'border-violet-400/50 bg-violet-500/18 text-violet-100 shadow-[0_0_16px_-4px_rgba(167,139,250,0.6)]'
-                : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
-            }`}
-            title={
-              lang === 'ar'
-                ? 'تشغيل/كتم الموسيقى الفضائية الخلفية والمؤثرات الموسيقية الحية المتفاعلة مع الزوم والتدوير والسحب والصفقات'
-                : 'Toggle Cinematic Cosmic Music & Live Motion-Reactive Musical FX'
-            }
-          >
-            {soundEnabled ? (
-              <Volume2 className="w-3.5 h-3.5 text-violet-300" />
-            ) : (
-              <VolumeX className="w-3.5 h-3.5 text-slate-400" />
-            )}
-            <span className="hidden sm:inline">
-              {lang === 'ar' ? 'موسيقى تفاعلية' : 'Live Music'}
-            </span>
-          </button>
+            {/* Desktop Inline Controls */}
+            <div className="hidden lg:flex items-center gap-1.5">
+              <div className="flex items-center bg-slate-950/35 backdrop-blur-md p-0.5 rounded-lg border border-white/12 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoCycle(false);
+                    setFocusMode('BALANCE');
+                  }}
+                  className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    focusMode === 'BALANCE'
+                      ? 'bg-cyan-400/20 text-cyan-200 font-semibold'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {lang === 'ar' ? 'الرصيد' : 'Balance'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAutoCycle(false);
+                    setFocusMode('PNL');
+                  }}
+                  className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    focusMode === 'PNL'
+                      ? 'bg-emerald-400/20 text-emerald-200 font-semibold'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {lang === 'ar' ? 'العائم' : 'PnL'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoCycle((v) => !v)}
+                  className={`px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    autoCycle
+                      ? 'bg-indigo-400/25 text-indigo-200 font-medium'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {lang === 'ar' ? 'تلقائي' : 'Auto'}
+                </button>
+              </div>
 
-          <button
-            type="button"
-            onClick={onToggleAuto}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
-              autoEnabled
-                ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                : 'border-white/15 bg-white/10 text-white hover:bg-white/20'
-            }`}
-          >
-            {autoEnabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            <span>
-              {autoEnabled
-                ? lang === 'ar'
-                  ? 'البوت نشط'
-                  : 'Bot Active'
-                : lang === 'ar'
-                  ? 'تشغيل البوت'
-                  : 'Start Bot'}
-            </span>
-          </button>
+              <button
+                type="button"
+                onClick={() => setShowCosmosBubbles((v) => !v)}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
+                  showCosmosBubbles
+                    ? 'border-sky-400/45 bg-sky-500/16 text-sky-100'
+                    : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
+                }`}
+              >
+                <Orbit className="w-3.5 h-3.5 text-sky-300" />
+                <span>{lang === 'ar' ? 'العملات' : 'Bubbles'}</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={onExit}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-cyan-400/40 bg-slate-950/40 hover:bg-cyan-400/20 text-white backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Minimize2 className="w-3.5 h-3.5 text-cyan-300" />
-            <span>{lang === 'ar' ? 'العودة للمنصة' : 'Exit Obsidian'}</span>
-          </button>
+              <button
+                type="button"
+                onClick={handleToggleAllTradeCharts}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
+                  openChartSymbols.length > 0
+                    ? 'border-cyan-400/45 bg-cyan-500/16 text-cyan-100'
+                    : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
+                }`}
+              >
+                {openChartSymbols.length > 1 ? (
+                  <Layers className="w-3.5 h-3.5 text-cyan-300" />
+                ) : (
+                  <CandlestickChart className="w-3.5 h-3.5 text-cyan-300" />
+                )}
+                <span>
+                  {openChartSymbols.length > 0
+                    ? lang === 'ar'
+                      ? `الشارتات (${openChartSymbols.length})`
+                      : `Charts (${openChartSymbols.length})`
+                    : lang === 'ar'
+                      ? `الشارتات (${positions.length || 1})`
+                      : `Charts (${positions.length || 1})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSoundEnabled(cosmosAudio.setEnabled(!soundEnabled))}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
+                  soundEnabled
+                    ? 'border-violet-400/50 bg-violet-500/18 text-violet-100'
+                    : 'border-white/15 bg-slate-950/35 text-slate-300 hover:text-white'
+                }`}
+                title={lang === 'ar' ? 'موسيقى فضائية تفاعلية' : 'Live Cosmic Music'}
+              >
+                {soundEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 text-violet-300" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleAuto}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold backdrop-blur-md border transition-colors cursor-pointer whitespace-nowrap ${
+                  autoEnabled
+                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                    : 'border-white/15 bg-white/10 text-white hover:bg-white/20'
+                }`}
+              >
+                {autoEnabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{autoEnabled ? (lang === 'ar' ? 'البوت نشط' : 'Bot On') : (lang === 'ar' ? 'تشغيل' : 'Start')}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onExit}
+              className="min-h-[38px] lg:min-h-0 flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border border-cyan-400/40 bg-slate-950/50 hover:bg-cyan-400/20 text-white backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Minimize2 className="w-3.5 h-3.5 text-cyan-300" />
+              <span className="hidden sm:inline">{lang === 'ar' ? 'العودة' : 'Exit'}</span>
+            </button>
+          </div>
         </div>
+
+        {/* Clean Expandable Mobile Obsidian Controls Sheet */}
+        {mobileMenuOpen && (
+          <div className="lg:hidden rounded-2xl bg-[#040816]/90 backdrop-blur-xl border border-cyan-400/25 p-2.5 flex flex-wrap items-center gap-1.5 shadow-2xl">
+            <button
+              type="button"
+              onClick={handleToggleAllTradeCharts}
+              className={`min-h-[36px] flex items-center gap-1.5 px-2.5 rounded-lg text-xs border cursor-pointer ${
+                openChartSymbols.length > 0
+                  ? 'border-cyan-400/45 bg-cyan-500/18 text-cyan-100'
+                  : 'border-white/12 bg-white/[0.04] text-slate-300'
+              }`}
+            >
+              <CandlestickChart className="w-3.5 h-3.5 text-cyan-300" />
+              <span>{lang === 'ar' ? `الشارتات (${openChartSymbols.length || positions.length || 1})` : 'Charts'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCosmosBubbles((v) => !v)}
+              className={`min-h-[36px] flex items-center gap-1.5 px-2.5 rounded-lg text-xs border cursor-pointer ${
+                showCosmosBubbles
+                  ? 'border-sky-400/45 bg-sky-500/18 text-sky-100'
+                  : 'border-white/12 bg-white/[0.04] text-slate-300'
+              }`}
+            >
+              <Orbit className="w-3.5 h-3.5 text-sky-300" />
+              <span>{lang === 'ar' ? 'العملات' : 'Bubbles'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSoundEnabled(cosmosAudio.setEnabled(!soundEnabled))}
+              className={`min-h-[36px] flex items-center gap-1.5 px-2.5 rounded-lg text-xs border cursor-pointer ${
+                soundEnabled
+                  ? 'border-violet-400/50 bg-violet-500/18 text-violet-100'
+                  : 'border-white/12 bg-white/[0.04] text-slate-300'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-violet-300" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+              <span>{lang === 'ar' ? 'موسيقى' : 'Music'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleAuto}
+              className={`min-h-[36px] flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                autoEnabled
+                  ? 'border-emerald-400/45 bg-emerald-500/18 text-emerald-200'
+                  : 'border-white/12 bg-white/10 text-white'
+              }`}
+            >
+              {autoEnabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              <span>{autoEnabled ? (lang === 'ar' ? 'إيقاف البوت' : 'Pause Bot') : (lang === 'ar' ? 'تشغيل البوت' : 'Start Bot')}</span>
+            </button>
+            <div className="flex items-center bg-white/[0.04] p-0.5 rounded-lg border border-white/10 text-[11px]">
+              {(['BALANCE', 'PNL'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    setAutoCycle(false);
+                    setFocusMode(m);
+                  }}
+                  className={`min-h-[32px] px-2 rounded-md cursor-pointer ${
+                    focusMode === m ? 'bg-cyan-400/20 text-cyan-200 font-semibold' : 'text-slate-300'
+                  }`}
+                >
+                  {m === 'BALANCE' ? (lang === 'ar' ? 'الرصيد' : 'Bal') : (lang === 'ar' ? 'العائم' : 'PnL')}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Central Cosmic Arena: Quiet Caption Under Giant Particle Sculpture + Independent Transparent Forecast Chart Cards */}

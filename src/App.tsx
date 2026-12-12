@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
+  Bot,
   CheckCircle2,
+  ChevronDown,
+  History,
+  PictureInPicture2,
   ShieldCheck,
+  Sparkles,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
@@ -37,6 +43,8 @@ import {
 import { AmbientSpaceField } from './components/AmbientSpaceField';
 import { ObsidianKineticStrip } from './components/ObsidianKineticStrip';
 import { ObsidianTheaterMode } from './components/ObsidianTheaterMode';
+import { ObsidianMobileWidget } from './components/ObsidianMobileWidget';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { getCoinSector } from './components/ObsidianCosmosBubbles';
 import { ParticleConstellationHUD } from './components/ParticleConstellationHUD';
 import { LiveChartCanvas } from './components/LiveChartCanvas';
@@ -178,7 +186,23 @@ export default function App() {
   const [vaultConfig, setVaultConfig] = useState<VaultConfig>(initialVault.config);
   const [botEvents, setBotEvents] = useState<LiveBotEvent[]>([]);
   const [breakerBypassedAt, setBreakerBypassedAt] = useState<number>(0);
-  const [obsidianTheaterOpen, setObsidianTheaterOpen] = useState<boolean>(false);
+  const [obsidianTheaterOpen, setObsidianTheaterOpen] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('mode') === 'obsidian';
+    } catch {
+      return false;
+    }
+  });
+  const [obsidianWidgetOpen, setObsidianWidgetOpen] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('widget') === 'obsidian';
+    } catch {
+      return false;
+    }
+  });
+  const [mobileWatchlistOpen, setMobileWatchlistOpen] = useState<boolean>(false);
 
   const lastAutoEntryRef = useRef<number>(0);
   const scannerBusyRef = useRef<boolean>(false);
@@ -1942,10 +1966,12 @@ export default function App() {
       {/* Whole-Platform Video-Inspired Deep Space Constellation Field (always active behind BOTH main app and Obsidian Mode!) */}
       <AmbientSpaceField />
 
-      {!obsidianTheaterOpen && (
+      <OfflineIndicator lang={lang} />
+
+      {!obsidianTheaterOpen && !obsidianWidgetOpen && (
       <>
       {/* Strict 3-Zone Top Bar Contract (Sheer Floating Obsidian Glass) */}
-      <header className="sticky top-0 z-30 h-14 px-4 lg:px-6 bg-[#02050E]/40 backdrop-blur-md border-b border-cyan-400/12 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 h-14 px-3 lg:px-6 bg-[#02050E]/60 backdrop-blur-md border-b border-cyan-400/12 flex items-center justify-between gap-3 lg:gap-8">
         {/* Zone 1: Single-element brand wordmark */}
         <a
           href="#terminal"
@@ -1953,12 +1979,12 @@ export default function App() {
             e.preventDefault();
             setActiveView('terminal');
           }}
-          className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+          className="text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
           {t.brand}
         </a>
 
-        {/* Zone 2: 4 clean single-line navigation links */}
+        {/* Zone 2: 4 clean single-line navigation links (Desktop) */}
         <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
           {(
             [
@@ -1983,12 +2009,30 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: 1 primary CTA button */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Quick Widget + PWA Install + Primary Automation CTA */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setObsidianWidgetOpen(true)}
+            className="flex items-center justify-center gap-1 min-h-[36px] px-2.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-400/25 text-cyan-200 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title={lang === 'ar' ? 'ويدجت أوبسيدن العائم للموبايل' : 'Obsidian Live Mobile Widget'}
+          >
+            <PictureInPicture2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">
+              {lang === 'ar' ? 'ويدجت' : 'Widget'}
+            </span>
+          </button>
+
+          <PWAInstallButton
+            lang={lang}
+            compact
+            onOpenObsidianWidget={() => setObsidianWidgetOpen(true)}
+          />
+
           <button
             type="button"
             onClick={toggleAutoEngine}
-            className={`px-4 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`min-h-[36px] px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               vaultConfig.autoEnabled
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                 : 'bg-white text-slate-950 hover:bg-slate-200'
@@ -1998,31 +2042,6 @@ export default function App() {
           </button>
         </div>
       </header>
-
-      {/* Mobile Navigation Row */}
-      <div className="flex md:hidden items-center overflow-x-auto border-b border-white/[0.08] bg-[#02050E]/45 backdrop-blur-md px-3 gap-4 text-xs">
-        {(
-          [
-            ['terminal', t.navTerminal],
-            ['inception', t.navInception],
-            ['research', t.navResearch],
-            ['vault', t.navVault],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            onClick={() => setActiveView(key)}
-            className={`py-2.5 border-b-2 whitespace-nowrap shrink-0 ${
-              activeView === key
-                ? 'border-cyan-400 text-white font-semibold'
-                : 'border-transparent text-slate-400'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
 
       {/* Living Obsidian Particle Constellation & Morphing Dot-Matrix Live Telemetry Ribbon */}
       <ObsidianKineticStrip
@@ -2067,14 +2086,29 @@ export default function App() {
         </div>
       )}
 
-      {/* MAIN WORKSPACE VIEWPORT */}
-      <main className="flex-1 w-full p-3 lg:p-5">
+      {/* MAIN WORKSPACE VIEWPORT (extra bottom clearance on mobile for thumb-zone bottom tab bar) */}
+      <main className="flex-1 w-full p-2.5 sm:p-3 lg:p-5 pb-20 md:pb-5">
         {activeView === 'terminal' && (
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-3.5 items-start">
-            {/* Column 1: Live Markets Watchlist Matrix (Core 16 or CoinMarketCap Top 100 with Official Logos) */}
-            <aside className="xl:col-span-2 obsidian-surface overflow-hidden flex flex-col max-h-[420px] xl:max-h-[960px]">
+            {/* Column 1: Live Markets Watchlist Matrix (Collapsible single-row drawer on mobile so chart stays above the fold!) */}
+            <aside className="xl:col-span-2 obsidian-surface overflow-hidden flex flex-col xl:max-h-[960px]">
+              {/* Mobile/Tablet compact collapsible bar */}
               <div className="px-3 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-slate-200 truncate">{t.watchlist}</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileWatchlistOpen((v) => !v)}
+                  className="flex items-center gap-2 min-w-0 text-start xl:pointer-events-none cursor-pointer"
+                >
+                  <span className="font-semibold text-slate-200 truncate">{t.watchlist}</span>
+                  <span className="xl:hidden font-mono-num text-[11px] text-cyan-300">
+                    ({activeTicker.baseAsset})
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-slate-400 xl:hidden transition-transform ${
+                      mobileWatchlistOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
                 <div className="flex items-center rounded-md bg-black/35 border border-white/10 p-0.5 text-[10px] font-mono-num shrink-0">
                   <button
                     type="button"
@@ -2100,7 +2134,11 @@ export default function App() {
                   </button>
                 </div>
               </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-white/[0.05]">
+              <div
+                className={`${
+                  mobileWatchlistOpen ? 'block max-h-[320px]' : 'hidden'
+                } xl:block xl:max-h-none flex-1 overflow-y-auto divide-y divide-white/[0.05]`}
+              >
                 {(watchlistScope === 'TOP100' && top100Tickers.length > 0 ? top100Tickers : tickers)
                   .length === 0
                   ? Array.from({ length: 12 }).map((_, i) => (
@@ -2120,7 +2158,10 @@ export default function App() {
                         <button
                           key={tk.symbol}
                           type="button"
-                          onClick={() => setSymbol(tk.symbol)}
+                          onClick={() => {
+                            setSymbol(tk.symbol);
+                            setMobileWatchlistOpen(false);
+                          }}
                           className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer ${
                             isActive
                               ? 'bg-cyan-500/12 text-white'
@@ -2772,6 +2813,40 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* Native-Feel Fixed Mobile Bottom Tab Bar (Thumb-Zone Ergonomics) */}
+      <nav
+        aria-label={lang === 'ar' ? 'التنقل السريع' : 'Mobile navigation'}
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#040814]/92 backdrop-blur-xl border-t border-cyan-400/18 px-2 pt-1.5 pb-[max(0.45rem,env(safe-area-inset-bottom))]"
+      >
+        <div className="grid grid-cols-4 gap-1">
+          {(
+            [
+              ['terminal', lang === 'ar' ? 'المرصد' : 'Terminal', Activity],
+              ['inception', lang === 'ar' ? 'الدورات' : 'History', History],
+              ['research', lang === 'ar' ? 'الأبحاث' : 'Intel', Sparkles],
+              ['vault', lang === 'ar' ? 'الخزنة' : 'Vault', Bot],
+            ] as const
+          ).map(([key, shortLabel, Icon]) => {
+            const active = activeView === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActiveView(key)}
+                className={`min-h-[44px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-cyan-500/15 text-cyan-200 font-semibold'
+                    : 'text-slate-400 active:bg-white/5'
+                }`}
+              >
+                <Icon className={`w-4 h-4 ${active ? 'text-cyan-300' : 'text-slate-400'}`} />
+                <span className="truncate">{shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
       </>
       )}
 
@@ -2792,7 +2867,31 @@ export default function App() {
           onSelectSymbol={setSymbol}
           onClosePosition={closePosition}
           onToggleAuto={toggleAutoEngine}
+          onOpenMobileWidget={() => {
+            setObsidianTheaterOpen(false);
+            setObsidianWidgetOpen(true);
+          }}
           onExit={() => setObsidianTheaterOpen(false)}
+        />
+      )}
+
+      {/* Dedicated Obsidian Mobile Live Widget + Floating Picture-in-Picture (PiP) Home-Screen Mini-Window */}
+      {obsidianWidgetOpen && (
+        <ObsidianMobileWidget
+          lang={lang}
+          totalEquityUsd={liveEquitySnapshot.totalEquity}
+          availableUsd={liveEquitySnapshot.availableToTrade}
+          positions={displayedPositions}
+          tickers={top100Tickers.length > 0 ? top100Tickers : tickers}
+          isRealMode={isRealModeActive}
+          autoEnabled={vaultConfig.autoEnabled}
+          onToggleAuto={toggleAutoEngine}
+          onOpenFullObsidian={() => {
+            setObsidianWidgetOpen(false);
+            setObsidianTheaterOpen(true);
+          }}
+          onExitToTerminal={() => setObsidianWidgetOpen(false)}
+          onClosePosition={closePosition}
         />
       )}
     </div>

@@ -727,13 +727,28 @@ export function analyzeQuantSignal(
   const cycleBias = cycle.cycleBias;
 
   // Weighted Confluence Synthesis
-  const weightedBias =
-    trendBias * 0.26 +
-    momentumBias * 0.20 +
-    orderflowBias * 0.20 +
-    structureBias * 0.16 +
-    cycleBias * 0.10 +
-    volatilityBias * 0.08;
+  const gannLive = computeGannSquareOf9(lastPrice);
+  const nearGannSupport =
+    gannLive.support > 0 && Math.abs(lastPrice - gannLive.support) <= atr14 * 0.45;
+  const nearGannResistance =
+    gannLive.resistance > 0 && Math.abs(lastPrice - gannLive.resistance) <= atr14 * 0.45;
+  const gannDigitalBias = nearGannSupport
+    ? 18
+    : nearGannResistance
+      ? -18
+      : 0;
+
+  const weightedBias = clamp(
+    trendBias * 0.25 +
+      momentumBias * 0.20 +
+      orderflowBias * 0.20 +
+      structureBias * 0.16 +
+      cycleBias * 0.10 +
+      volatilityBias * 0.07 +
+      gannDigitalBias * 0.06,
+    -100,
+    100
+  );
 
   // Factor alignment agreement boosts conviction (orthogonal confirmation)
   const factorBiases = [trendBias, momentumBias, orderflowBias, volatilityBias, cycleBias, structureBias];
@@ -742,7 +757,10 @@ export function analyzeQuantSignal(
   const rawStrength = Math.abs(weightedBias);
   const alignmentBonus = (alignedCount / 6) * 24;
   const hurstBoost = hurst > 0.56 ? 6 : hurst < 0.44 ? 4 : 0;
-  const conviction = Math.round(clamp(rawStrength * 0.76 + alignmentBonus + hurstBoost, 18, 97));
+  const gannConfluenceBoost = gannDigitalBias * dominantSign > 0 ? 4 : 0;
+  const conviction = Math.round(
+    clamp(rawStrength * 0.76 + alignmentBonus + hurstBoost + gannConfluenceBoost, 18, 97)
+  );
 
   let direction: SignalDirection = 'NEUTRAL';
   if (weightedBias >= 42 && conviction >= 74) direction = 'STRONG_LONG';
@@ -847,7 +865,7 @@ export function analyzeQuantSignal(
     },
   ];
 
-  // 1. Detect Live-Validated Classical Patterns (with Real Invalidation Flip, Orderflow & Dynamic Regime Ghost Candles)
+  // 1. Detect Live-Validated Classical Patterns (with Real Invalidation Flip, Orderflow, Harmonic XABCD, Gann Digital & Cycle Timing)
   const stepSec = n >= 2 ? Math.max(60, candles[n - 1].time - candles[n - 2].time) : 3600;
   const patterns = detectDynamicChartPatterns(
     candles,
@@ -859,6 +877,8 @@ export function analyzeQuantSignal(
       rsi14,
       macdAccel: macdHistogram > prevMacdHist,
       takerBuyRatioPct,
+      barsToInflection: cycle.barsToInflection,
+      cyclePeriodBars: cycle.periodBars,
     }
   );
 
@@ -993,6 +1013,42 @@ function seededUnit(seed: number, step: number): number {
 }
 
 // Algorithmic Classical Chart Patterns, Harmonic XABCD, SMC FVG/Order Blocks & Target-Locked Ghost Candles
+// Scale-invariant Gann Square-of-9 Digital Support / Pivot / Resistance Calculator
+// Works accurately from $0.00001 meme coins up to $100,000+ BTC by normalizing into [25, 2500]
+export function computeGannSquareOf9(price: number): {
+  support: number;
+  pivot: number;
+  resistance: number;
+  stepDeg: number;
+} {
+  if (!Number.isFinite(price) || price <= 0) {
+    return { support: 0, pivot: 0, resistance: 0, stepDeg: 45 };
+  }
+  let scale = 1;
+  let norm = price;
+  while (norm < 25) {
+    norm *= 10;
+    scale *= 10;
+  }
+  while (norm > 2500) {
+    norm /= 10;
+    scale /= 10;
+  }
+  const root = Math.sqrt(norm);
+  // Use 45° (0.125 root increment) for crisp intraday digital harmonic levels
+  const stepRoot = 0.125;
+  const baseStep = Math.round(root / stepRoot) * stepRoot;
+  const pivot = (baseStep * baseStep) / scale;
+  const supRoot = Math.max(0.5, (baseStep <= root ? baseStep : baseStep - stepRoot) - stepRoot * 0.5);
+  const resRoot = (baseStep >= root ? baseStep : baseStep + stepRoot) + stepRoot * 0.5;
+  return {
+    support: Number(((supRoot * supRoot) / scale).toPrecision(7)),
+    pivot: Number(pivot.toPrecision(7)),
+    resistance: Number(((resRoot * resRoot) / scale).toPrecision(7)),
+    stepDeg: 45,
+  };
+}
+
 function detectDynamicChartPatterns(
   candles: Candle[],
   atr14: number,
@@ -1003,6 +1059,8 @@ function detectDynamicChartPatterns(
     rsi14: number;
     macdAccel: boolean;
     takerBuyRatioPct: number;
+    barsToInflection?: number;
+    cyclePeriodBars?: number;
   }
 ): DynamicChartPatterns {
   const n = candles.length;
@@ -1193,44 +1251,81 @@ function detectDynamicChartPatterns(
     }
   }
 
-  // 3. Harmonic X-A-B-C-D Pattern Construction from confirmed alternating pivots + projected D
+  // 3. Harmonic X-A-B-C-D Pattern Construction (Scott Carney Standards + Fibonacci Time Symmetry)
   let harmonic: HarmonicXABCD | null = null;
   if (pivots.length >= 4) {
     const [X, A, B, C] = pivots.slice(-4);
-    const xa = Math.abs(A.price - X.price) || 1;
+    const alternatingValid =
+      X.type !== A.type && A.type !== B.type && B.type !== C.type;
+    const xa = Math.abs(A.price - X.price);
     const ab = Math.abs(B.price - A.price);
     const bc = Math.abs(C.price - B.price);
-    const abRatio = Number((ab / xa).toFixed(2));
-    const bcRatio = Number((bc / (ab || 1)).toFixed(2));
-    const isBullishHarmonic = A.price > X.price;
-    const dTime = last.time + stepSec * 4;
-    const dExt = abRatio <= 0.55 ? 0.886 : 0.786;
-    const dPrice = isBullishHarmonic
-      ? Math.max(0.000001, A.price - xa * dExt)
-      : A.price + xa * dExt;
 
-    const harmonicTitle =
-      abRatio >= 0.55 && abRatio <= 0.72
-        ? 'Gartley 0.786'
-        : abRatio < 0.55
-          ? 'Bat 0.886'
-          : 'Butterfly 1.272';
+    if (alternatingValid && xa > atr14 * 0.8 && ab > 0) {
+      const abRatio = Number((ab / xa).toFixed(2));
+      const bcRatio = Number((bc / ab).toFixed(2));
+      const isBullishHarmonic = A.price > X.price;
 
-    harmonic = {
-      name: `${isBullishHarmonic ? 'Bullish' : 'Bearish'} ${harmonicTitle}`,
-      bias: isBullishHarmonic ? 'BULLISH' : 'BEARISH',
-      points: {
-        X: { time: X.time, price: X.price },
-        A: { time: A.time, price: A.price },
-        B: { time: B.time, price: B.price },
-        C: { time: C.time, price: C.price },
-        D: { time: dTime, price: dPrice },
-      },
-      abRatio,
-      bcRatio,
-      przLow: dPrice - atr14 * 0.45,
-      przHigh: dPrice + atr14 * 0.45,
-    };
+      // Exact Scott Carney XA-D projection ratios:
+      // Bat (0.382-0.55 -> 0.886), Gartley (0.55-0.72 -> 0.786),
+      // Butterfly (0.72-0.886 -> 1.272), Crab (>0.886 -> 1.618)
+      let harmonicTitle: string;
+      let dExt: number;
+      if (abRatio < 0.55) {
+        harmonicTitle = 'Bat 0.886';
+        dExt = 0.886;
+      } else if (abRatio <= 0.72) {
+        harmonicTitle = 'Gartley 0.786';
+        dExt = 0.786;
+      } else if (abRatio <= 0.886) {
+        harmonicTitle = 'Butterfly 1.272';
+        dExt = 1.272;
+      } else {
+        harmonicTitle = 'Crab 1.618';
+        dExt = 1.618;
+      }
+
+      const rawDPrice = isBullishHarmonic
+        ? Math.max(0.000001, A.price - xa * dExt)
+        : A.price + xa * dExt;
+
+      // Keep D within a realistic ±14% price envelope of current price so deep Crab extensions never distort autoscale
+      const maxSpan = Math.max(atr14 * 8.5, last.close * 0.14);
+      const dPrice = clamp(rawDPrice, Math.max(0.000001, last.close - maxSpan), last.close + maxSpan);
+
+      // Fibonacci Time Symmetry for Point D completion window from real A->B & B->C bar spans
+      const abBars = Math.max(2, Math.abs(B.index - A.index));
+      const bcBars = Math.max(2, Math.abs(C.index - B.index));
+      const fibCdBars = clamp(Math.round(Math.max(abBars * 0.786, bcBars * 1.272)), 3, 12);
+      const fibDTime = C.time + fibCdBars * stepSec;
+      const dTime = Math.max(last.time + stepSec * 2, Math.min(last.time + stepSec * 12, fibDTime));
+
+      // Tight PRZ (Potential Reversal Zone) blending XA projection & BC 1.272 extension
+      const bcExtPrice = isBullishHarmonic
+        ? Math.max(0.000001, C.price - bc * 1.272)
+        : C.price + bc * 1.272;
+      const przHalf = clamp(
+        Math.min(atr14 * 0.5, Math.abs(dPrice - bcExtPrice) * 0.35 + atr14 * 0.22),
+        atr14 * 0.18,
+        atr14 * 0.55
+      );
+
+      harmonic = {
+        name: `${isBullishHarmonic ? 'Bullish' : 'Bearish'} ${harmonicTitle}`,
+        bias: isBullishHarmonic ? 'BULLISH' : 'BEARISH',
+        points: {
+          X: { time: X.time, price: X.price },
+          A: { time: A.time, price: A.price },
+          B: { time: B.time, price: B.price },
+          C: { time: C.time, price: C.price },
+          D: { time: dTime, price: dPrice },
+        },
+        abRatio,
+        bcRatio,
+        przLow: Math.max(0.000001, dPrice - przHalf),
+        przHigh: dPrice + przHalf,
+      };
+    }
   }
 
   // 4. Smart Money Concepts: Fair Value Gaps (FVG) & Institutional Order Blocks (OB)
@@ -1508,6 +1603,11 @@ function detectDynamicChartPatterns(
     runningClose = close;
   }
 
+  const gann = computeGannSquareOf9(last.close);
+  const barsToTurn = clamp(context?.barsToInflection ?? 6, 2, 12);
+  const cyclePeriodBars = context?.cyclePeriodBars ?? 24;
+  const nextCycleTurnTime = last.time + stepSec * barsToTurn;
+
   return {
     patternNameAr,
     patternNameEn,
@@ -1526,6 +1626,16 @@ function detectDynamicChartPatterns(
     harmonic,
     smcZones: trimmedZones,
     ghostCandles,
+    digitalLevels: {
+      gannSupport: gann.support,
+      gannResistance: gann.resistance,
+      gannPivot: gann.pivot,
+      gannStepDeg: gann.stepDeg,
+      harmonicCompletionTime: harmonic ? harmonic.points.D.time : null,
+      nextCycleTurnTime,
+      barsToTurn,
+      cyclePeriodBars,
+    },
   };
 }
 

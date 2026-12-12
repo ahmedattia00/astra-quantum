@@ -374,24 +374,26 @@ export function ObsidianKineticStrip({
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
+
   return (
-    <div className="px-3 lg:px-5 pt-3">
-      <div className="relative obsidian-surface overflow-hidden px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <div className="px-3 lg:px-5 pt-2.5 lg:pt-3">
+      <div className="relative obsidian-surface overflow-hidden px-3 lg:px-4 py-2 lg:py-2.5 flex flex-col lg:flex-row lg:flex-wrap lg:items-center lg:justify-between gap-2 lg:gap-3">
         {/* Living Obsidian Kinetic Particle Stream Layer */}
         <canvas
           ref={bgCanvasRef}
           aria-hidden="true"
-          className="absolute inset-0 pointer-events-none opacity-90"
+          className="absolute inset-0 pointer-events-none opacity-85"
         />
 
-        {/* Pair Identity + Obsidian Morphing Particle Price + Unboxed Live Telemetry */}
-        <div className="relative z-10 flex flex-wrap items-center gap-x-4 gap-y-1.5">
-          <div className="flex items-center gap-2.5">
-            <span className="text-base font-bold font-mono-num text-white tracking-tight">
+        {/* Row 1: Pair Identity + Live Price + Quick Mobile Triggers */}
+        <div className="relative z-10 flex items-center justify-between lg:justify-start gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-sm sm:text-base font-bold font-mono-num text-white tracking-tight whitespace-nowrap">
               {activeTicker.baseAsset}/USDT
             </span>
 
-            {/* Video-Signature Morphing Obsidian Dot-Matrix Live Price */}
+            {/* Video-Signature Morphing Obsidian Dot-Matrix Live Price (Tablet/Desktop) */}
             <div
               className={`hidden sm:flex items-center rounded-lg border px-1.5 py-0.5 transition-colors duration-300 ${
                 tickFlash === 'up'
@@ -405,9 +407,9 @@ export function ObsidianKineticStrip({
               <canvas ref={digitCanvasRef} aria-label={priceString} />
             </div>
 
-            {/* Crisp Fallback / Accessible Live Numeric Price on Small Screens */}
+            {/* Crisp Live Numeric Price on Mobile */}
             <span
-              className={`sm:hidden text-lg font-mono-num font-bold ${
+              className={`sm:hidden text-base font-mono-num font-bold truncate ${
                 tickFlash === 'up'
                   ? 'text-emerald-300 obsidian-tick-up'
                   : tickFlash === 'down'
@@ -419,10 +421,9 @@ export function ObsidianKineticStrip({
             </span>
 
             <span
-              className={`text-xs font-mono-num font-semibold px-1.5 py-0.5 rounded ${
-                activeTicker.change24h >= 0
-                  ? 'text-emerald-300 bg-emerald-500/10'
-                  : 'text-rose-300 bg-rose-500/10'
+              dir="ltr"
+              className={`text-xs font-mono-num font-semibold whitespace-nowrap ${
+                activeTicker.change24h >= 0 ? 'text-emerald-300' : 'text-rose-300'
               }`}
             >
               {activeTicker.change24h >= 0 ? '+' : ''}
@@ -430,6 +431,36 @@ export function ObsidianKineticStrip({
             </span>
           </div>
 
+          {/* Mobile Compact Quick Triggers (Obsidian + Controls Drawer) */}
+          <div className="flex lg:hidden items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenObsidianMode}
+              className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-semibold border border-cyan-400/45 bg-cyan-500/18 text-cyan-100 flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-cyan-300" />
+              <span>{lang === 'ar' ? 'أوبسيدن' : 'Obsidian'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileToolsOpen((v) => !v)}
+              className={`min-h-[38px] px-2.5 rounded-lg text-[11px] font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                mobileToolsOpen
+                  ? 'border-cyan-400/50 bg-cyan-500/20 text-white'
+                  : 'border-white/12 bg-slate-950/45 text-slate-300'
+              }`}
+            >
+              {mobileToolsOpen
+                ? lang === 'ar'
+                  ? 'إغلاق'
+                  : 'Done'
+                : lang === 'ar'
+                  ? 'فلاتر'
+                  : 'Filters'}
+            </button>
+          </div>
+
+          {/* Desktop Unboxed Equity & Edge Telemetry */}
           <div className="hidden xl:flex items-center gap-3.5 text-xs text-slate-300/90 font-mono-num border-s border-white/10 ps-4">
             <span>
               {lang === 'ar' ? 'الرصيد:' : 'Equity:'}{' '}
@@ -471,12 +502,44 @@ export function ObsidianKineticStrip({
           </div>
         </div>
 
-        {/* Controls: Dedicated Obsidian Theater Button + Virtual/Real + Search + Spot/Futures + Timeframe + Lang */}
-        <div className="relative z-10 flex flex-wrap items-center gap-2">
+        {/* Mobile Always-Accessible Single-Line Timeframes + Equity Readout (Zero Wrapping Clutter) */}
+        <div className="relative z-10 flex lg:hidden items-center justify-between gap-2 overflow-x-auto no-scrollbar pt-0.5">
+          <div className="flex items-center bg-slate-950/40 p-0.5 rounded-lg border border-white/10 font-mono-num shrink-0">
+            {timeframes.slice(0, 6).map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                onClick={() => onSelectInterval(tf)}
+                className={`min-h-[32px] px-2.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  interval === tf
+                    ? 'bg-cyan-400/25 text-cyan-200'
+                    : 'text-slate-400'
+                }`}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
+
+          <div dir="ltr" className="text-[11px] font-mono-num text-slate-300 whitespace-nowrap shrink-0">
+            <span className="text-white font-semibold">${totalEquityUsd.toFixed(2)}</span>
+            <span className="text-slate-600 mx-1">·</span>
+            <span className={floatingPnlUsd >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+              {floatingPnlUsd >= 0 ? '+' : ''}${floatingPnlUsd.toFixed(2)}
+            </span>
+          </div>
+        </div>
+
+        {/* Collapsible Mobile Controls Drawer + Inline Desktop Controls */}
+        <div
+          className={`relative z-10 ${
+            mobileToolsOpen ? 'flex' : 'hidden'
+          } lg:flex flex-wrap items-center gap-2 pt-1.5 lg:pt-0 border-t border-white/[0.07] lg:border-t-0`}
+        >
           <button
             type="button"
             onClick={onOpenObsidianMode}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold border border-cyan-400/50 bg-gradient-to-r from-indigo-500/25 via-cyan-500/20 to-indigo-500/25 hover:from-indigo-500/40 hover:via-cyan-400/35 hover:to-indigo-500/40 text-cyan-100 shadow-[0_0_18px_-6px_rgba(34,211,238,0.65)] transition-all cursor-pointer whitespace-nowrap shrink-0"
+            className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold border border-cyan-400/50 bg-gradient-to-r from-indigo-500/25 via-cyan-500/20 to-indigo-500/25 hover:from-indigo-500/40 hover:via-cyan-400/35 hover:to-indigo-500/40 text-cyan-100 shadow-[0_0_18px_-6px_rgba(34,211,238,0.65)] transition-all cursor-pointer whitespace-nowrap shrink-0"
             title={
               lang === 'ar'
                 ? 'فتح وضع أوبسيدن الفضائي (الخلفية الكونية + الرصيد والصفقات المفتوحة فقط)'
@@ -491,7 +554,7 @@ export function ObsidianKineticStrip({
             <button
               type="button"
               onClick={() => onSelectExecutionTarget('PAPER')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[34px] lg:min-h-0 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 executionTarget === 'PAPER'
                   ? 'bg-cyan-500/25 text-cyan-200'
                   : 'text-slate-400 hover:text-slate-200'
@@ -502,7 +565,7 @@ export function ObsidianKineticStrip({
             <button
               type="button"
               onClick={() => onSelectExecutionTarget('BINANCE')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[34px] lg:min-h-0 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 executionTarget === 'BINANCE'
                   ? 'bg-emerald-400 text-slate-950 font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
@@ -512,14 +575,14 @@ export function ObsidianKineticStrip({
             </button>
           </div>
 
-          <form onSubmit={onPairSearchSubmit} className="relative flex items-center">
+          <form onSubmit={onPairSearchSubmit} className="relative flex items-center flex-1 sm:flex-none">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute start-2.5 pointer-events-none" />
             <input
               type="text"
               value={pairSearch}
               onChange={(e) => onPairSearchChange(e.target.value)}
               placeholder={t.searchPairPlaceholder}
-              className="w-36 sm:w-44 bg-slate-950/35 rounded-lg border border-white/12 ps-8 pe-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-cyan-400/70"
+              className="w-full sm:w-44 min-h-[36px] lg:min-h-0 bg-slate-950/35 rounded-lg border border-white/12 ps-8 pe-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-cyan-400/70"
             />
           </form>
 
@@ -527,7 +590,7 @@ export function ObsidianKineticStrip({
             <button
               type="button"
               onClick={() => onSelectMarketMode('SPOT')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[34px] lg:min-h-0 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 marketMode === 'SPOT'
                   ? 'bg-white/15 text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -538,7 +601,7 @@ export function ObsidianKineticStrip({
             <button
               type="button"
               onClick={() => onSelectMarketMode('FUTURES')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[34px] lg:min-h-0 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 marketMode === 'FUTURES'
                   ? 'bg-white/15 text-white'
                   : 'text-slate-400 hover:text-slate-200'
@@ -548,7 +611,7 @@ export function ObsidianKineticStrip({
             </button>
           </div>
 
-          <div className="flex items-center bg-slate-950/35 p-0.5 rounded-lg border border-white/12 font-mono-num">
+          <div className="hidden lg:flex items-center bg-slate-950/35 p-0.5 rounded-lg border border-white/12 font-mono-num">
             {timeframes.map((tf) => (
               <button
                 key={tf}
@@ -568,7 +631,7 @@ export function ObsidianKineticStrip({
           <button
             type="button"
             onClick={onToggleLang}
-            className="px-2.5 py-1.5 rounded-lg text-xs font-mono-num border border-white/12 bg-slate-950/35 text-slate-200 hover:border-cyan-400/45 cursor-pointer whitespace-nowrap shrink-0"
+            className="min-h-[36px] lg:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-mono-num border border-white/12 bg-slate-950/35 text-slate-200 hover:border-cyan-400/45 cursor-pointer whitespace-nowrap shrink-0"
           >
             {lang === 'ar' ? 'EN' : 'عربي'}
           </button>

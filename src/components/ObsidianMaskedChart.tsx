@@ -462,19 +462,65 @@ export function ObsidianMaskedChart({
                 ctx.lineWidth = 1.25;
                 ctx.stroke();
 
+                // Harmonic PRZ shaded zone around Point D
+                const przTopY = toY(h.przHigh);
+                const przBotY = toY(h.przLow);
+                if (przTopY !== null && przBotY !== null) {
+                  const zy = Math.min(przTopY, przBotY);
+                  const zh = Math.max(4, Math.abs(przBotY - przTopY));
+                  const zx = Math.max(0, pD.x - barPx * 1.2);
+                  const zw = Math.max(20, plotW - zx);
+                  ctx.fillStyle =
+                    h.bias === 'BULLISH'
+                      ? 'rgba(34, 211, 238, 0.12)'
+                      : 'rgba(244, 63, 94, 0.12)';
+                  ctx.fillRect(zx, zy, zw, zh);
+                }
+
                 ctx.font = '700 9px "JetBrains Mono", monospace';
                 for (const pt of [pX, pA, pB, pC, pD]) {
                   ctx.beginPath();
-                  ctx.arc(pt.x, pt.y, 2.8, 0, Math.PI * 2);
+                  ctx.arc(pt.x, pt.y, pt.label === 'D' ? 3.4 : 2.8, 0, Math.PI * 2);
                   ctx.fillStyle = pt.label === 'D' ? '#22D3EE' : '#818CF8';
                   ctx.fill();
-                  ctx.fillStyle = '#E2E8F0';
-                  ctx.fillText(pt.label, pt.x + 4, pt.y - 4);
+                  const txt =
+                    pt.label === 'D'
+                      ? `D $${formatPrice(h.points.D.price)}`
+                      : pt.label;
+                  const tw = ctx.measureText(txt).width;
+                  ctx.fillStyle = pt.label === 'D' ? '#22D3EE' : '#E2E8F0';
+                  ctx.fillText(
+                    txt,
+                    Math.max(4, Math.min(plotW - tw - 4, pt.x + 4)),
+                    Math.max(12, Math.min(plotH - 6, pt.y - 4))
+                  );
                 }
               }
             }
 
-            // 4. Classical Target & Breakout Lines
+            // 3.5 Subtle Time-Cycle Inflection Window beam (when expanded or standard)
+            if (st.showPatterns && st.size !== 'compact' && patterns.digitalLevels) {
+              const turnX = toX(patterns.digitalLevels.nextCycleTurnTime);
+              if (turnX !== null && turnX > 10 && turnX < plotW - 10) {
+                ctx.save();
+                ctx.setLineDash([2, 4]);
+                ctx.beginPath();
+                ctx.moveTo(turnX, 14);
+                ctx.lineTo(turnX, plotH);
+                ctx.strokeStyle = 'rgba(192, 132, 252, 0.34)';
+                ctx.lineWidth = 0.9;
+                ctx.stroke();
+                ctx.restore();
+                const tag = `CYCLE +${patterns.digitalLevels.barsToTurn}B`;
+                ctx.font = '600 8px "JetBrains Mono", monospace';
+                const tw = ctx.measureText(tag).width;
+                ctx.fillStyle = 'rgba(216, 180, 254, 0.8)';
+                ctx.fillText(tag, Math.max(4, Math.min(plotW - tw - 4, turnX - tw / 2)), 11);
+              }
+            }
+
+            // 4. Classical Target & Breakout Lines (viewport-clamped with anti-overlap)
+            let lastBreakY: number | null = null;
             if (st.showPatterns && lastX !== null) {
               const targetY = toY(patterns.breakoutTargetPrice);
               const breakY = toY(patterns.breakoutLevel);
@@ -493,12 +539,13 @@ export function ObsidianMaskedChart({
 
                 if (st.size !== 'compact') {
                   ctx.font = '600 8.5px "JetBrains Mono", monospace';
+                  const bTxt = `BREAK $${formatPrice(patterns.breakoutLevel)}`;
+                  const bw = ctx.measureText(bTxt).width;
+                  const bx = Math.max(6, Math.min(plotW - bw - 6, lastX + 6));
+                  const by = Math.max(12, Math.min(plotH - 6, breakY - 3));
+                  lastBreakY = by;
                   ctx.fillStyle = 'rgba(251, 191, 36, 0.88)';
-                  ctx.fillText(
-                    `BREAK $${formatPrice(patterns.breakoutLevel)}`,
-                    Math.max(6, lastX + 6),
-                    breakY - 3
-                  );
+                  ctx.fillText(bTxt, bx, by);
                 }
               }
 
@@ -519,11 +566,14 @@ export function ObsidianMaskedChart({
                 ctx.font = '700 9px "JetBrains Mono", monospace';
                 ctx.fillStyle = targetColor;
                 const moveSign = patterns.measuredMovePct >= 0 ? '+' : '';
-                const label =
-                  st.size === 'compact'
-                    ? `TGT $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`
-                    : `CLASSICAL TARGET $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`;
-                ctx.fillText(label, Math.max(6, lastX + 6), targetY - 5);
+                const label = `TGT $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`;
+                const tw = ctx.measureText(label).width;
+                const tx = Math.max(6, Math.min(plotW - tw - 6, lastX + 6));
+                let ty = Math.max(12, Math.min(plotH - 6, targetY - 5));
+                if (lastBreakY !== null && Math.abs(ty - lastBreakY) < 13) {
+                  ty = ty >= lastBreakY ? Math.min(plotH - 6, lastBreakY + 13) : Math.max(12, lastBreakY - 13);
+                }
+                ctx.fillText(label, tx, ty);
               }
             }
 

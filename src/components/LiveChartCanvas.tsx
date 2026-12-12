@@ -507,26 +507,155 @@ export function LiveChartCanvas({
                 ctx.stroke();
                 ctx.restore();
 
-                // Vertex nodes + X/A/B/C/D labels
-                ctx.font = '700 10px "JetBrains Mono", monospace';
+                // Helper for clamped, crisp pill-free chart labels with anti-collision tracking
+                const placedLabels: Array<{ x: number; y: number; w: number }> = [];
+                const drawSafeLabel = (
+                  text: string,
+                  rawX: number,
+                  rawY: number,
+                  color: string,
+                  font = '700 10px "JetBrains Mono", monospace'
+                ) => {
+                  ctx.font = font;
+                  const tw = ctx.measureText(text).width;
+                  const x = Math.max(6, Math.min(plotW - tw - 6, rawX));
+                  let y = Math.max(14, Math.min(plotH - 6, rawY));
+                  for (const prev of placedLabels) {
+                    const overlapX = x < prev.x + prev.w + 6 && x + tw + 6 > prev.x;
+                    if (overlapX && Math.abs(y - prev.y) < 13) {
+                      y = y >= prev.y ? Math.min(plotH - 6, prev.y + 13) : Math.max(14, prev.y - 13);
+                    }
+                  }
+                  placedLabels.push({ x, y, w: tw });
+                  ctx.fillStyle = color;
+                  ctx.fillText(text, x, y);
+                };
+
+                // PRZ (Potential Reversal Zone) shaded band around Point D
+                const przTopY = toY(h.przHigh);
+                const przBotY = toY(h.przLow);
+                if (przTopY !== null && przBotY !== null) {
+                  const zy = Math.min(przTopY, przBotY);
+                  const zh = Math.max(4, Math.abs(przBotY - przTopY));
+                  const zx = Math.max(0, pD.x - barPx * 1.5);
+                  const zw = Math.max(24, plotW - zx);
+                  ctx.fillStyle =
+                    h.bias === 'BULLISH'
+                      ? 'rgba(34, 211, 238, 0.11)'
+                      : 'rgba(244, 63, 94, 0.11)';
+                  ctx.strokeStyle =
+                    h.bias === 'BULLISH'
+                      ? 'rgba(34, 211, 238, 0.45)'
+                      : 'rgba(244, 63, 94, 0.45)';
+                  ctx.lineWidth = 0.85;
+                  ctx.fillRect(zx, zy, zw, zh);
+                  ctx.strokeRect(zx, zy, zw, zh);
+                }
+
+                // Vertex nodes + X/A/B/C/D labels (with exact $D target price)
                 for (const pt of [pX, pA, pB, pC, pD]) {
                   ctx.beginPath();
-                  ctx.arc(pt.x, pt.y, 3.2, 0, Math.PI * 2);
+                  ctx.arc(pt.x, pt.y, pt.label === 'D' ? 4 : 3.2, 0, Math.PI * 2);
                   ctx.fillStyle = pt.label === 'D' ? '#06B6D4' : '#818CF8';
                   ctx.fill();
-                  ctx.fillStyle = '#E2E8F0';
-                  ctx.fillText(pt.label, pt.x + 5, pt.y - 5);
+                  if (pt.label === 'D') {
+                    drawSafeLabel(
+                      `D $${formatPrice(h.points.D.price)} · ${h.name.replace(/^(Bullish|Bearish)\s+/i, '')}`,
+                      pt.x + 6,
+                      pt.y - 6,
+                      '#22D3EE',
+                      '700 9.5px "JetBrains Mono", monospace'
+                    );
+                  } else {
+                    drawSafeLabel(pt.label, pt.x + 5, pt.y - 5, '#E2E8F0');
+                  }
                 }
 
                 // Fibonacci Ratio annotations
-                ctx.font = '600 9px "JetBrains Mono", monospace';
-                ctx.fillStyle = 'rgba(165, 180, 252, 0.92)';
-                ctx.fillText(`${h.abRatio}`, (pX.x + pB.x) / 2, (pX.y + pB.y) / 2 - 4);
-                ctx.fillText(`${h.bcRatio}`, (pA.x + pC.x) / 2, (pA.y + pC.y) / 2 - 4);
+                drawSafeLabel(
+                  `${h.abRatio}`,
+                  (pX.x + pB.x) / 2,
+                  (pX.y + pB.y) / 2 - 4,
+                  'rgba(165, 180, 252, 0.92)',
+                  '600 9px "JetBrains Mono", monospace'
+                );
+                drawSafeLabel(
+                  `${h.bcRatio}`,
+                  (pA.x + pC.x) / 2,
+                  (pA.y + pC.y) / 2 - 4,
+                  'rgba(165, 180, 252, 0.92)',
+                  '600 9px "JetBrains Mono", monospace'
+                );
               }
             }
 
-            // 4. Classical Pattern Measured Target Beacon & Breakout Confirmation Line
+            // 3.5 Gann Square-of-9 Digital S/R & FFT Time-Cycle Inflection Window
+            if (st.showPatterns && patterns.digitalLevels && lastX !== null) {
+              const dl = patterns.digitalLevels;
+
+              // Subtle vertical Time-Cycle Inflection Window holographic beam
+              const turnX = toX(dl.nextCycleTurnTime);
+              if (turnX !== null && turnX > 12 && turnX < plotW - 12) {
+                ctx.save();
+                ctx.setLineDash([2, 4]);
+                ctx.beginPath();
+                ctx.moveTo(turnX, 16);
+                ctx.lineTo(turnX, plotH);
+                ctx.strokeStyle = 'rgba(192, 132, 252, 0.36)';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                ctx.restore();
+
+                const cycleTag = `CYCLE +${dl.barsToTurn}B`;
+                ctx.font = '600 8.5px "JetBrains Mono", monospace';
+                const ctw = ctx.measureText(cycleTag).width;
+                ctx.fillStyle = 'rgba(216, 180, 254, 0.82)';
+                ctx.fillText(
+                  cycleTag,
+                  Math.max(6, Math.min(plotW - ctw - 6, turnX - ctw / 2)),
+                  12
+                );
+              }
+
+              // Subtle Gann Square-of-9 Digital S/R edge markers
+              const gSupY = toY(dl.gannSupport);
+              const gResY = toY(dl.gannResistance);
+              if (gSupY !== null && gSupY > 12 && gSupY < plotH - 12) {
+                ctx.save();
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(Math.max(0, plotW - 92), gSupY);
+                ctx.lineTo(plotW, gSupY);
+                ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+                ctx.lineWidth = 0.9;
+                ctx.stroke();
+                ctx.restore();
+                ctx.font = '600 8.5px "JetBrains Mono", monospace';
+                const tag = `GANN S $${formatPrice(dl.gannSupport)}`;
+                const tw = ctx.measureText(tag).width;
+                ctx.fillStyle = 'rgba(125, 211, 252, 0.78)';
+                ctx.fillText(tag, Math.max(6, plotW - tw - 4), gSupY - 3);
+              }
+              if (gResY !== null && gResY > 12 && gResY < plotH - 12) {
+                ctx.save();
+                ctx.setLineDash([2, 3]);
+                ctx.beginPath();
+                ctx.moveTo(Math.max(0, plotW - 92), gResY);
+                ctx.lineTo(plotW, gResY);
+                ctx.strokeStyle = 'rgba(244, 114, 182, 0.42)';
+                ctx.lineWidth = 0.9;
+                ctx.stroke();
+                ctx.restore();
+                ctx.font = '600 8.5px "JetBrains Mono", monospace';
+                const tag = `GANN R $${formatPrice(dl.gannResistance)}`;
+                const tw = ctx.measureText(tag).width;
+                ctx.fillStyle = 'rgba(249, 168, 212, 0.78)';
+                ctx.fillText(tag, Math.max(6, plotW - tw - 4), gResY - 3);
+              }
+            }
+
+            // 4. Classical Pattern Measured Target Beacon & Breakout Confirmation Line (with viewport clamping)
+            let lastBreakLabelY: number | null = null;
             if (st.showPatterns && lastX !== null) {
               const targetY = toY(patterns.breakoutTargetPrice);
               const breakY = toY(patterns.breakoutLevel);
@@ -544,12 +673,13 @@ export function LiveChartCanvas({
                 ctx.restore();
 
                 ctx.font = '600 9px "JetBrains Mono", monospace';
-                ctx.fillStyle = 'rgba(251, 191, 36, 0.85)';
-                ctx.fillText(
-                  `BREAKOUT $${formatPrice(patterns.breakoutLevel)}`,
-                  Math.max(8, lastX + 8),
-                  breakY - 4
-                );
+                const bText = `BREAKOUT $${formatPrice(patterns.breakoutLevel)}`;
+                const bw = ctx.measureText(bText).width;
+                const bx = Math.max(8, Math.min(plotW - bw - 8, lastX + 8));
+                const by = Math.max(14, Math.min(plotH - 8, breakY - 4));
+                lastBreakLabelY = by;
+                ctx.fillStyle = 'rgba(251, 191, 36, 0.88)';
+                ctx.fillText(bText, bx, by);
               }
 
               if (targetY !== null && targetY > 10 && targetY < plotH - 10) {
@@ -567,11 +697,14 @@ export function LiveChartCanvas({
                 ctx.font = '700 10px "JetBrains Mono", monospace';
                 ctx.fillStyle = targetColor;
                 const moveSign = patterns.measuredMovePct >= 0 ? '+' : '';
-                ctx.fillText(
-                  `CLASSICAL TARGET $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`,
-                  Math.max(8, lastX + 8),
-                  targetY - 6
-                );
+                const tText = `TARGET $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`;
+                const tw = ctx.measureText(tText).width;
+                const tx = Math.max(8, Math.min(plotW - tw - 8, lastX + 8));
+                let ty = Math.max(14, Math.min(plotH - 8, targetY - 6));
+                if (lastBreakLabelY !== null && Math.abs(ty - lastBreakLabelY) < 14) {
+                  ty = ty >= lastBreakLabelY ? Math.min(plotH - 8, lastBreakLabelY + 14) : Math.max(14, lastBreakLabelY - 14);
+                }
+                ctx.fillText(tText, tx, ty);
               }
             }
 
@@ -620,8 +753,9 @@ export function LiveChartCanvas({
                     ctx.fill();
                   }
 
-                  // Wave milestone labels (W1 Break, W2 Retest, W3 Expand, Classical Target)
-                  ctx.font = '700 10px "JetBrains Mono", monospace';
+                  // Wave milestone labels clamped safely inside plot viewport
+                  ctx.font = '700 9.5px "JetBrains Mono", monospace';
+                  let lastWaveLabelY = -999;
                   for (const pt of wavePts) {
                     if (!pt.label) continue;
                     const isFinal = pt.label.endsWith('Target');
@@ -638,7 +772,14 @@ export function LiveChartCanvas({
                         ? '#34D399'
                         : '#FDA4AF'
                       : '#67E8F9';
-                    ctx.fillText(pt.label, pt.x - 12, pt.y - 10);
+                    const lw = ctx.measureText(pt.label).width;
+                    const lx = Math.max(6, Math.min(plotW - lw - 6, pt.x - lw / 2));
+                    let ly = Math.max(14, Math.min(plotH - 8, pt.y - 10));
+                    if (Math.abs(ly - lastWaveLabelY) < 13) {
+                      ly = Math.min(plotH - 8, ly + 18);
+                    }
+                    lastWaveLabelY = ly;
+                    ctx.fillText(pt.label, lx, ly);
                   }
                 }
               }

@@ -6,7 +6,9 @@ import {
   Rotate3d,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -244,6 +246,7 @@ export function ObsidianCosmosBubbles({
   const [zoomPercent, setZoomPercent] = useState<number>(100);
   const [jumpQuery, setJumpQuery] = useState<string>('');
   const [jumpFocused, setJumpFocused] = useState<boolean>(false);
+  const [filtersOpen, setFiltersOpen] = useState<boolean>(false);
   const [hoveredBubble, setHoveredBubble] = useState<{
     ticker: TickerItem;
     sector: SectorMeta;
@@ -1483,90 +1486,56 @@ export function ObsidianCosmosBubbles({
         </div>
       )}
 
-      {/* Translucent Cosmic Flight Deck: Hyper-Jump Search, 360° Mode, Deep Zoom, Liquidity Pulse Radar & Sectors */}
+      {/* Compact Collapsible Cosmic Filter & Radar Dock (Keeps Galaxy 100% Unobstructed on Mobile & Desktop!) */}
       {!hasExpandedChart && (
-        <div className="pointer-events-auto fixed start-4 top-16 z-20 flex flex-col gap-1.5 max-w-[290px]">
-          {/* Hyper-Jump Cosmic Search Bar */}
-          <div className="relative">
-            <div className="flex items-center gap-1.5 rounded-xl bg-[#040816]/55 backdrop-blur-md border border-white/14 focus-within:border-cyan-400/55 px-2.5 py-1.5 text-[11px]">
-              <Search className="w-3.5 h-3.5 text-cyan-300/85 shrink-0" />
-              <input
-                type="text"
-                value={jumpQuery}
-                onFocus={() => setJumpFocused(true)}
-                onBlur={() => window.setTimeout(() => setJumpFocused(false), 180)}
-                onChange={(e) => setJumpQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && jumpMatches[0]) {
-                    triggerHyperJump(jumpMatches[0].symbol, true);
-                    setJumpQuery('');
-                    setJumpFocused(false);
-                  }
-                }}
-                placeholder={
-                  lang === 'ar'
-                    ? 'انتقال فضائي سريع لعملة (BTC, SOL...)'
-                    : 'Hyper-Jump to coin (BTC, SOL...)'
-                }
-                className="w-full bg-transparent text-white placeholder:text-slate-400 focus:outline-none text-[11px]"
-              />
-            </div>
+        <div className="pointer-events-auto fixed start-3 sm:start-4 top-16 z-20 flex flex-col gap-1.5 max-w-[285px]">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFiltersOpen((v) => !v)}
+              className={`min-h-[38px] px-3 rounded-xl border backdrop-blur-md text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                filtersOpen || selectedSector !== 'ALL' || surgeOnly
+                  ? 'border-cyan-400/50 bg-cyan-500/18 text-cyan-100'
+                  : 'border-white/14 bg-[#040816]/60 text-slate-200 hover:text-white'
+              }`}
+            >
+              {filtersOpen ? (
+                <X className="w-3.5 h-3.5 text-cyan-300" />
+              ) : (
+                <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-300" />
+              )}
+              <span>
+                {surgeOnly
+                  ? lang === 'ar'
+                    ? 'نبض السيولة'
+                    : 'Surge Radar'
+                  : selectedSector !== 'ALL'
+                    ? lang === 'ar'
+                      ? CRYPTO_SECTORS[selectedSector].nameAr
+                      : CRYPTO_SECTORS[selectedSector].nameEn
+                    : lang === 'ar'
+                      ? 'فلاتر والبحث'
+                      : 'Filters'}
+              </span>
+            </button>
 
-            {jumpFocused && jumpMatches.length > 0 && (
-              <div className="absolute top-full mt-1 inset-x-0 rounded-xl bg-[#040816]/92 backdrop-blur-lg border border-cyan-400/30 shadow-2xl overflow-hidden divide-y divide-white/[0.06] z-40">
-                {jumpMatches.map((tk) => (
-                  <button
-                    key={tk.symbol}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      triggerHyperJump(tk.symbol, true);
-                      setJumpQuery('');
-                      setJumpFocused(false);
-                    }}
-                    className="w-full px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] hover:bg-cyan-400/15 transition-colors cursor-pointer font-mono-num"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {tk.logoUrl && (
-                        <img
-                          src={tk.logoUrl}
-                          alt={tk.baseAsset}
-                          className="w-4 h-4 rounded-full shrink-0"
-                        />
-                      )}
-                      <span className="font-bold text-white">{tk.baseAsset}</span>
-                      <span className="text-[10px] text-slate-400 truncate">{tk.name}</span>
-                    </div>
-                    <span
-                      dir="ltr"
-                      className={tk.change24h >= 0 ? 'text-teal-300' : 'text-rose-300'}
-                    >
-                      ${formatPrice(tk.price)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Deep Zoom (12% - 600%) + Free Pan / 360° 3D Spin Mode Switch */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div className="flex items-center gap-0.5 rounded-xl bg-[#040816]/52 backdrop-blur-md border border-white/12 px-1.5 py-1 text-[11px] font-mono-num">
+            {/* Ultra-compact quick Zoom & Reset micro strip */}
+            <div className="flex items-center gap-0.5 rounded-xl bg-[#040816]/55 backdrop-blur-md border border-white/12 px-1 py-0.5 text-[10px] font-mono-num">
               <button
                 type="button"
                 onClick={() => applyZoomFactor(1.38)}
-                className="p-1 rounded-md text-slate-200 hover:text-cyan-200 hover:bg-white/10 transition-colors cursor-pointer"
+                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-200 hover:text-cyan-200 hover:bg-white/10 transition-colors cursor-pointer"
                 title={lang === 'ar' ? 'زوم إن عميق حتى 600%' : 'Deep Zoom In (up to 600%)'}
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
-              <span dir="ltr" className="px-1 text-[10px] text-cyan-200 min-w-[38px] text-center">
+              <span dir="ltr" className="hidden sm:inline px-1 text-[10px] text-cyan-200 min-w-[34px] text-center">
                 {zoomPercent}%
               </span>
               <button
                 type="button"
                 onClick={() => applyZoomFactor(0.72)}
-                className="p-1 rounded-md text-slate-200 hover:text-cyan-200 hover:bg-white/10 transition-colors cursor-pointer"
+                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-200 hover:text-cyan-200 hover:bg-white/10 transition-colors cursor-pointer"
                 title={lang === 'ar' ? 'زوم أوت بعيد جداً حتى 12%' : 'Far Zoom Out (down to 12%)'}
               >
                 <ZoomOut className="w-3.5 h-3.5" />
@@ -1574,187 +1543,227 @@ export function ObsidianCosmosBubbles({
               <button
                 type="button"
                 onClick={resetCamera}
-                className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                 title={lang === 'ar' ? 'إعادة ضبط الكاميرا للمركز' : 'Reset 360° Camera'}
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
             </div>
-
-            {/* Pan vs 360° 3D Spin Switch */}
-            <div className="flex items-center rounded-xl bg-[#040816]/52 backdrop-blur-md border border-white/12 p-0.5 text-[10px]">
-              <button
-                type="button"
-                onClick={() => {
-                  setDragMode('PAN');
-                  cosmosAudio.playSectorShift(1);
-                }}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                  dragMode === 'PAN'
-                    ? 'bg-cyan-400/22 text-cyan-100 font-semibold'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-                title={
-                  lang === 'ar'
-                    ? 'سحب حر لإخراج وتحريك المجرة في أي اتجاه'
-                    : 'Free Pan in any direction'
-                }
-              >
-                <Move className="w-3 h-3" />
-                <span>{lang === 'ar' ? 'سحب حر' : 'Pan'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setDragMode('ORBIT360');
-                  cosmosAudio.playSectorShift(4);
-                }}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg transition-colors cursor-pointer ${
-                  dragMode === 'ORBIT360'
-                    ? 'bg-indigo-400/28 text-indigo-100 font-semibold'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-                title={
-                  lang === 'ar'
-                    ? 'تدوير المجرة 360 درجة وإمالة ثلاثية الأبعاد (أو بالزر الأيمن)'
-                    : '360° 3D Galaxy Orbit (or Right-Drag anytime)'
-                }
-              >
-                <Rotate3d className="w-3 h-3" />
-                <span>360°</span>
-              </button>
-            </div>
           </div>
 
-          {/* Top 25/50/100 + Liquidity Pulse Radar Toggle */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <div className="flex items-center rounded-xl bg-[#040816]/50 backdrop-blur-md border border-white/12 p-0.5 text-[10px] font-mono-num">
-              {([25, 50, 100] as const).map((lim, limIdx) => (
+          {filtersOpen && (
+            <div className="rounded-2xl bg-[#040816]/88 backdrop-blur-xl border border-cyan-400/25 p-2.5 shadow-2xl flex flex-col gap-2">
+              {/* Hyper-Jump Cosmic Search Bar */}
+              <div className="relative">
+                <div className="flex items-center gap-1.5 rounded-xl bg-white/[0.04] border border-white/14 focus-within:border-cyan-400/55 px-2.5 py-1.5 text-[11px]">
+                  <Search className="w-3.5 h-3.5 text-cyan-300/85 shrink-0" />
+                  <input
+                    type="text"
+                    value={jumpQuery}
+                    onFocus={() => setJumpFocused(true)}
+                    onBlur={() => window.setTimeout(() => setJumpFocused(false), 180)}
+                    onChange={(e) => setJumpQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && jumpMatches[0]) {
+                        triggerHyperJump(jumpMatches[0].symbol, true);
+                        setJumpQuery('');
+                        setJumpFocused(false);
+                        setFiltersOpen(false);
+                      }
+                    }}
+                    placeholder={
+                      lang === 'ar'
+                        ? 'بحث سريع عن عملة (BTC, SOL...)'
+                        : 'Jump to coin (BTC, SOL...)'
+                    }
+                    className="w-full bg-transparent text-white placeholder:text-slate-400 focus:outline-none text-xs"
+                  />
+                </div>
+
+                {jumpFocused && jumpMatches.length > 0 && (
+                  <div className="absolute top-full mt-1 inset-x-0 rounded-xl bg-[#040816]/96 backdrop-blur-lg border border-cyan-400/30 shadow-2xl overflow-hidden divide-y divide-white/[0.06] z-40">
+                    {jumpMatches.map((tk) => (
+                      <button
+                        key={tk.symbol}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          triggerHyperJump(tk.symbol, true);
+                          setJumpQuery('');
+                          setJumpFocused(false);
+                          setFiltersOpen(false);
+                        }}
+                        className="w-full px-2.5 py-2 flex items-center justify-between gap-2 text-xs hover:bg-cyan-400/15 transition-colors cursor-pointer font-mono-num"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          {tk.logoUrl && (
+                            <img
+                              src={tk.logoUrl}
+                              alt={tk.baseAsset}
+                              className="w-4 h-4 rounded-full shrink-0"
+                            />
+                          )}
+                          <span className="font-bold text-white">{tk.baseAsset}</span>
+                          <span className="text-[10px] text-slate-400 truncate">{tk.name}</span>
+                        </div>
+                        <span
+                          dir="ltr"
+                          className={tk.change24h >= 0 ? 'text-teal-300' : 'text-rose-300'}
+                        >
+                          ${formatPrice(tk.price)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Pan / 360° + Top Count + Surge Radar */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center rounded-lg bg-white/[0.04] border border-white/10 p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDragMode('PAN');
+                      cosmosAudio.playSectorShift(1);
+                    }}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer ${
+                      dragMode === 'PAN'
+                        ? 'bg-cyan-400/22 text-cyan-100 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Move className="w-3 h-3" />
+                    <span>{lang === 'ar' ? 'سحب' : 'Pan'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDragMode('ORBIT360');
+                      cosmosAudio.playSectorShift(4);
+                    }}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer ${
+                      dragMode === 'ORBIT360'
+                        ? 'bg-indigo-400/28 text-indigo-100 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Rotate3d className="w-3 h-3" />
+                    <span>360°</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center rounded-lg bg-white/[0.04] border border-white/10 p-0.5 text-[10px] font-mono-num">
+                  {([25, 50, 100] as const).map((lim, limIdx) => (
+                    <button
+                      key={lim}
+                      type="button"
+                      onClick={() => {
+                        setCoinLimit(lim);
+                        cosmosAudio.playSectorShift(limIdx + 2);
+                      }}
+                      className={`px-1.5 py-1 rounded-md transition-colors cursor-pointer ${
+                        coinLimit === lim
+                          ? 'bg-cyan-400/22 text-cyan-100 font-semibold'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {lim}
+                    </button>
+                  ))}
+                </div>
+
                 <button
-                  key={lim}
                   type="button"
                   onClick={() => {
-                    setCoinLimit(lim);
-                    cosmosAudio.playSectorShift(limIdx + 2);
+                    const next = !surgeOnly;
+                    setSurgeOnly(next);
+                    setSelectedSector('ALL');
+                    cosmosAudio.playRadarSweep(next);
                   }}
-                  className={`px-2 py-0.5 rounded-lg transition-colors cursor-pointer ${
-                    coinLimit === lim
-                      ? 'bg-cyan-400/22 text-cyan-100 font-semibold'
-                      : 'text-slate-400 hover:text-white'
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors cursor-pointer ${
+                    surgeOnly
+                      ? 'border-amber-400/60 bg-amber-400/18 text-amber-200'
+                      : 'border-white/10 bg-white/[0.04] text-slate-300 hover:text-amber-200'
                   }`}
                 >
-                  Top {lim}
+                  <Radar className="w-3 h-3 text-amber-300" />
+                  <span>{lang === 'ar' ? 'السيولة' : 'Surge'}</span>
                 </button>
-              ))}
-            </div>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                const next = !surgeOnly;
-                setSurgeOnly(next);
-                setSelectedSector('ALL');
-                cosmosAudio.playRadarSweep(next);
-              }}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-[10px] font-semibold border backdrop-blur-md transition-colors cursor-pointer ${
-                surgeOnly
-                  ? 'border-amber-400/60 bg-amber-400/18 text-amber-200 shadow-[0_0_16px_-4px_rgba(251,191,36,0.55)]'
-                  : 'border-white/12 bg-[#040816]/50 text-slate-300 hover:text-amber-200'
-              }`}
-              title={
-                lang === 'ar'
-                  ? 'رادار السيولة: إظهار العملات ذات الانفجار السعري والسيولة الأعلى الآن'
-                  : 'Liquidity Pulse Radar: spotlight surging breakout coins'
-              }
-            >
-              <Radar className="w-3 h-3 text-amber-300" />
-              <span>{lang === 'ar' ? 'نبض السيولة' : 'Surge Radar'}</span>
-            </button>
-          </div>
+              {surgeOnly && surgingSymbols.leaders.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 rounded-xl bg-amber-500/8 border border-amber-400/20 p-1.5">
+                  {surgingSymbols.leaders.map((tk) => (
+                    <button
+                      key={tk.symbol}
+                      type="button"
+                      onClick={() => {
+                        triggerHyperJump(tk.symbol, true);
+                        setFiltersOpen(false);
+                      }}
+                      className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-amber-400/20 text-[10px] font-mono-num text-white transition-colors cursor-pointer"
+                    >
+                      <span>{tk.baseAsset}</span>
+                      <span dir="ltr" className={tk.change24h >= 0 ? 'text-teal-300' : 'text-rose-300'}>
+                        {tk.change24h >= 0 ? '+' : ''}
+                        {tk.change24h.toFixed(1)}%
+                      </span>
+                      <Sparkles className="w-2.5 h-2.5 text-amber-300" />
+                    </button>
+                  ))}
+                </div>
+              )}
 
-          {/* Quick Hyper-Jump Surge Leaders Bar when Liquidity Radar is active */}
-          {surgeOnly && surgingSymbols.leaders.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[#040816]/62 backdrop-blur-md border border-amber-400/25 p-1.5">
-              {surgingSymbols.leaders.map((tk) => (
+              {/* Clean Sector Filter Buttons */}
+              <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-white/[0.08]">
                 <button
-                  key={tk.symbol}
                   type="button"
-                  onClick={() => triggerHyperJump(tk.symbol, true)}
-                  className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/[0.06] hover:bg-amber-400/20 text-[10px] font-mono-num text-white transition-colors cursor-pointer"
+                  onClick={() => {
+                    setSelectedSector('ALL');
+                    setSurgeOnly(false);
+                    cosmosAudio.playSectorShift(0);
+                  }}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] border transition-colors cursor-pointer ${
+                    selectedSector === 'ALL' && !surgeOnly
+                      ? 'border-cyan-400/50 bg-cyan-500/18 text-cyan-100 font-semibold'
+                      : 'border-white/10 bg-white/[0.03] text-slate-300 hover:text-white'
+                  }`}
                 >
-                  {tk.logoUrl && (
-                    <img
-                      src={tk.logoUrl}
-                      alt={tk.baseAsset}
-                      className="w-3.5 h-3.5 rounded-full"
-                    />
-                  )}
-                  <span>{tk.baseAsset}</span>
-                  <span
-                    dir="ltr"
-                    className={tk.change24h >= 0 ? 'text-teal-300' : 'text-rose-300'}
-                  >
-                    {tk.change24h >= 0 ? '+' : ''}
-                    {tk.change24h.toFixed(1)}%
-                  </span>
-                  <Sparkles className="w-2.5 h-2.5 text-amber-300" />
+                  <Compass className="w-3 h-3" />
+                  <span>{lang === 'ar' ? `الكل (${visibleTickers.length})` : `All (${visibleTickers.length})`}</span>
                 </button>
-              ))}
+                {activeSectors.map((secId, secIdx) => {
+                  const sec = CRYPTO_SECTORS[secId];
+                  const active = selectedSector === secId && !surgeOnly;
+                  return (
+                    <button
+                      key={secId}
+                      type="button"
+                      onClick={() => {
+                        setSurgeOnly(false);
+                        setSelectedSector(active ? 'ALL' : secId);
+                        cosmosAudio.playSectorShift(active ? 0 : secIdx + 1);
+                      }}
+                      className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white/12 text-white font-semibold'
+                          : 'border-white/10 bg-white/[0.03] text-slate-300 hover:text-white'
+                      }`}
+                      style={
+                        active
+                          ? { borderColor: sec.color, boxShadow: `0 0 12px -4px ${sec.color}` }
+                          : undefined
+                      }
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: sec.color }} />
+                      <span>{lang === 'ar' ? sec.nameAr : sec.nameEn}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
-
-          {/* Astronomical 7-Sector Geometry Spotlight */}
-          <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedSector('ALL');
-                setSurgeOnly(false);
-                cosmosAudio.playSectorShift(0);
-              }}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] border backdrop-blur-md transition-colors cursor-pointer ${
-                selectedSector === 'ALL' && !surgeOnly
-                  ? 'border-cyan-400/50 bg-cyan-500/18 text-cyan-100 font-semibold'
-                  : 'border-white/10 bg-[#040816]/42 text-slate-300 hover:text-white'
-              }`}
-            >
-              <Compass className="w-3 h-3" />
-              <span>
-                {lang === 'ar' ? `الكل (${visibleTickers.length})` : `All (${visibleTickers.length})`}
-              </span>
-            </button>
-            {activeSectors.map((secId, secIdx) => {
-              const sec = CRYPTO_SECTORS[secId];
-              const active = selectedSector === secId && !surgeOnly;
-              return (
-                <button
-                  key={secId}
-                  type="button"
-                  onClick={() => {
-                    setSurgeOnly(false);
-                    setSelectedSector(active ? 'ALL' : secId);
-                    cosmosAudio.playSectorShift(active ? 0 : secIdx + 1);
-                  }}
-                  className={`flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] border backdrop-blur-md transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-white/12 text-white font-semibold'
-                      : 'border-white/10 bg-[#040816]/42 text-slate-300 hover:text-white'
-                  }`}
-                  style={
-                    active
-                      ? { borderColor: sec.color, boxShadow: `0 0 12px -4px ${sec.color}` }
-                      : undefined
-                  }
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full"
-                    style={{ backgroundColor: sec.color }}
-                  />
-                  <span>{lang === 'ar' ? sec.nameAr : sec.nameEn}</span>
-                </button>
-              );
-            })}
-          </div>
         </div>
       )}
     </>

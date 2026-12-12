@@ -172,6 +172,16 @@ export interface DynamicChartPatterns {
   harmonic: HarmonicXABCD | null;
   smcZones: SmartMoneyZone[];
   ghostCandles: GhostCandle[];
+  digitalLevels?: {
+    gannSupport: number;
+    gannResistance: number;
+    gannPivot: number;
+    gannStepDeg: number;
+    harmonicCompletionTime: number | null;
+    nextCycleTurnTime: number;
+    barsToTurn: number;
+    cyclePeriodBars: number;
+  };
 }
 
 export interface MTFTimeframeBias {

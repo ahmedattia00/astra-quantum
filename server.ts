@@ -98,12 +98,48 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 8000): Promise<unkn
   }
 }
 
+function adaptEndpointForMexc(endpointPath: string): string {
+  // MEXC /api/v3 mirrors Binance JSON structure, using 60m for 1h and 1W for 1w
+  return endpointPath
+    .replace(/interval=1h\b/g, 'interval=60m')
+    .replace(/interval=1w\b/g, 'interval=1W');
+}
+
 async function fetchBinanceSpot(endpointPath: string): Promise<unknown> {
-  const bases = ['https://data-api.binance.vision', 'https://api.binance.com'];
-  let lastError: unknown;
-  for (const base of bases) {
+  // Primary: Binance global mirrors (fast in EU/Asia/Cloud Run)
+  // Automatic Failover: MEXC & Binance.US (100% US-IP friendly, prevents Render US HTTP 451!)
+  const attempts: Array<{ url: string; filterSymbols?: Set<string> }> = [
+    { url: `https://data-api.binance.vision${endpointPath}` },
+    { url: `https://api.binance.com${endpointPath}` },
+  ];
+
+  // If endpoint uses Binance multi-symbol JSON param (?symbols=...), MEXC prefers unfiltered /api/v3/ticker/24hr filtered locally
+  const symbolsMatch = endpointPath.match(/^\/api\/v3\/ticker\/24hr\?symbols=(.+)$/);
+  if (symbolsMatch) {
+    let filterSet: Set<string> | undefined;
     try {
-      return await fetchJsonWithTimeout(`${base}${endpointPath}`, 7000);
+      const parsed = JSON.parse(decodeURIComponent(symbolsMatch[1])) as string[];
+      if (Array.isArray(parsed)) filterSet = new Set(parsed);
+    } catch {
+      filterSet = undefined;
+    }
+    attempts.push({ url: `https://api.binance.us${endpointPath}` });
+    attempts.push({ url: 'https://api.mexc.com/api/v3/ticker/24hr', filterSymbols: filterSet });
+  } else {
+    attempts.push({ url: `https://api.mexc.com${adaptEndpointForMexc(endpointPath)}` });
+    attempts.push({ url: `https://api.binance.us${endpointPath}` });
+  }
+
+  let lastError: unknown;
+  for (const attempt of attempts) {
+    try {
+      const data = await fetchJsonWithTimeout(attempt.url, 7000);
+      if (attempt.filterSymbols && Array.isArray(data)) {
+        return (data as Array<Record<string, unknown>>).filter(
+          (row) => typeof row.symbol === 'string' && attempt.filterSymbols!.has(row.symbol)
+        );
+      }
+      return data;
     } catch (err) {
       lastError = err;
     }
