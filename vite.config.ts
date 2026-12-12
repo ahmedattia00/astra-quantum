@@ -13,9 +13,9 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: null,
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: [],
         manifest: {
-          id: '/?source=pwa',
+          id: '/',
           name: 'Astral Quant — Crypto Automated Edge',
           short_name: 'AstralQuant',
           description: 'Space-grade quantitative crypto trading terminal with Obsidian Cosmos Mode, harmonic forecasting, and live automated execution.',
@@ -24,7 +24,7 @@ export default defineConfig(() => {
           display: 'standalone',
           display_override: ['standalone', 'minimal-ui'],
           orientation: 'portrait-primary',
-          start_url: '/?source=pwa',
+          start_url: '/',
           scope: '/',
           dir: 'rtl',
           lang: 'ar',
@@ -68,7 +68,11 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
+          globPatterns: ['**/*.{js,css,html,ico,svg,woff,woff2}', 'apple-touch-icon.png'],
+          globIgnores: ['**/assets/aistudio/**', 'assets/aistudio/**'],
           navigateFallbackDenylist: [/^\/api\//, /^\/coin-logo\//, /^\/healthz/],
           runtimeCaching: [
             {
