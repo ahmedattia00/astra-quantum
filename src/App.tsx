@@ -5,14 +5,10 @@ import {
   Bot,
   CheckCircle2,
   ChevronDown,
-  Fingerprint,
   History,
-  Lock,
-  LockOpen,
   PictureInPicture2,
   ShieldCheck,
   Sparkles,
-  Trash2,
   TrendingDown,
   TrendingUp,
   X,
@@ -54,13 +50,6 @@ import {
   computeDynamicTradeMargin,
   evaluateLearnedAdjustment,
 } from './lib/learningEngine';
-import {
-  clearEnrolledBiometric,
-  enrollBiometricForPin,
-  hasEnrolledBiometric,
-  isBiometricHardwareAvailable,
-  unlockPinWithBiometric,
-} from './lib/biometricVault';
 import { AmbientSpaceField } from './components/AmbientSpaceField';
 import { ObsidianKineticStrip } from './components/ObsidianKineticStrip';
 import { ObsidianTheaterMode } from './components/ObsidianTheaterMode';
@@ -255,254 +244,16 @@ export default function App() {
     }
   });
   const [mobileWatchlistOpen, setMobileWatchlistOpen] = useState<boolean>(false);
-  const [vaultPinRequired, setVaultPinRequired] = useState<boolean>(false);
-  // Vault PIN is kept strictly in React memory (never stored plaintext in localStorage/sessionStorage).
-  const [vaultPin, setVaultPin] = useState<string>('');
-  const [vaultPinUnlocked, setVaultPinUnlocked] = useState<boolean>(true);
-  const [pinModalOpen, setPinModalOpen] = useState<boolean>(false);
-  const [pinInput, setPinInput] = useState<string>('');
-  const [pinError, setPinError] = useState<string | null>(null);
-  const [pinVerifying, setPinVerifying] = useState<boolean>(false);
-  const [biometricSupported, setBiometricSupported] = useState<boolean>(false);
-  const [biometricEnrolled, setBiometricEnrolled] = useState<boolean>(() => hasEnrolledBiometric());
-  const [biometricBusy, setBiometricBusy] = useState<boolean>(false);
-  const [biometricNotice, setBiometricNotice] = useState<string | null>(null);
-  const [enrollBiometricAfterPin, setEnrollBiometricAfterPin] = useState<boolean>(true);
-  const [showManualPinInput, setShowManualPinInput] = useState<boolean>(() => !hasEnrolledBiometric());
 
-  const getVaultHeaders = useCallback((): Record<string, string> => {
-    const base: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    };
-    if (vaultPin) {
-      base['X-Vault-Pin'] = vaultPin;
-    }
-    return base;
-  }, [vaultPin]);
-
-  const openVaultShieldModal = useCallback(() => {
-    setPinError(null);
-    setBiometricNotice(null);
-    const enrolled = hasEnrolledBiometric();
-    setBiometricEnrolled(enrolled);
-    setShowManualPinInput(!enrolled);
-    setPinModalOpen(true);
-  }, []);
-
+  // Clean up any legacy local vault/biometric keys from previous sessions
   useEffect(() => {
-    let active = true;
-    // Purge any legacy plaintext PIN from sessionStorage so secrets remain memory-only or hardware-encrypted.
     try {
       sessionStorage.removeItem('astral_vault_pin_v1');
+      localStorage.removeItem('astral_bio_vault_meta_v1');
     } catch {
       // ignore
     }
-    isBiometricHardwareAvailable().then((supported) => {
-      if (active) setBiometricSupported(supported);
-    });
-    fetch('/api/security/status', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { pinRequired?: boolean } | null) => {
-        if (!active || !data) return;
-        const required = Boolean(data.pinRequired);
-        setVaultPinRequired(required);
-        setVaultPinUnlocked(!required);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
   }, []);
-
-  const handleUnlockWithBiometric = useCallback(async () => {
-    if (biometricBusy) return;
-    setBiometricBusy(true);
-    setPinError(null);
-    setBiometricNotice(null);
-    try {
-      const bio = await unlockPinWithBiometric(lang);
-      if (!bio.ok || !bio.pin) {
-        const stillEnrolled = hasEnrolledBiometric();
-        setBiometricEnrolled(stillEnrolled);
-        if (!stillEnrolled) setShowManualPinInput(true);
-        setPinError(
-          bio.error ||
-            (lang === 'ar'
-              ? 'فشل التحقق بالبصمة — استخدم الرمز السري للدخول.'
-              : 'Biometric verification failed — use manual PIN.')
-        );
-        setPinModalOpen(true);
-        return;
-      }
-
-      const verifyRes = await fetch('/api/security/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: bio.pin }),
-      });
-      const data = (await verifyRes.json()) as { ok?: boolean; error?: string };
-
-      if (verifyRes.ok && data.ok) {
-        setVaultPin(bio.pin);
-        setVaultPinUnlocked(true);
-        setPinModalOpen(false);
-        setPinInput('');
-        setPinError(null);
-        setActionFeedback(
-          lang === 'ar'
-            ? 'تم فتح درع التداول بالبصمة بنجاح ✓'
-            : 'Trading Shield unlocked with Fingerprint ✓'
-        );
-        return;
-      }
-
-      if (verifyRes.status === 401) {
-        await clearEnrolledBiometric();
-        setBiometricEnrolled(false);
-        setShowManualPinInput(true);
-        setPinModalOpen(true);
-        setPinError(
-          lang === 'ar'
-            ? 'تم تغيير رمز APP_ACCESS_PIN على السيرفر — أدخل الرمز الجديد مرة واحدة لإعادة ربط البصمة.'
-            : 'Server APP_ACCESS_PIN changed — enter the new PIN once to re-link Fingerprint.'
-        );
-        return;
-      }
-
-      setPinModalOpen(true);
-      setPinError(
-        data.error ||
-          (lang === 'ar'
-            ? 'تعذّر التحقق من السيرفر حالياً.'
-            : 'Could not verify with server right now.')
-      );
-    } catch {
-      setPinModalOpen(true);
-      setPinError(
-        lang === 'ar'
-          ? 'تعذّر التحقق بالبصمة الآن — يمكنك استخدام الرمز السري.'
-          : 'Biometric unlock unavailable right now — please use PIN.'
-      );
-    } finally {
-      setBiometricBusy(false);
-    }
-  }, [biometricBusy, lang]);
-
-  const handleEnrollBiometricNow = useCallback(async () => {
-    if (!vaultPinUnlocked || !vaultPin || biometricBusy) return;
-    setBiometricBusy(true);
-    setPinError(null);
-    setBiometricNotice(null);
-    try {
-      const enrolled = await enrollBiometricForPin(vaultPin, lang);
-      if (enrolled.ok) {
-        setBiometricEnrolled(true);
-        setShowManualPinInput(false);
-        setBiometricNotice(
-          lang === 'ar'
-            ? 'تم ربط بصمة الجهاز بنجاح ✓ — من الآن تفتح الدرع بلمسة واحدة بدون باسوورد.'
-            : 'Device Fingerprint / FaceID linked ✓ — 1-tap unlock is now active.'
-        );
-      } else {
-        setPinError(
-          enrolled.error ||
-            (lang === 'ar' ? 'تعذّر تفعيل البصمة حالياً.' : 'Could not enable Fingerprint right now.')
-        );
-      }
-    } finally {
-      setBiometricBusy(false);
-    }
-  }, [vaultPinUnlocked, vaultPin, biometricBusy, lang]);
-
-  const handleRemoveBiometric = useCallback(async () => {
-    await clearEnrolledBiometric();
-    setBiometricEnrolled(false);
-    setShowManualPinInput(true);
-    setPinError(null);
-    setBiometricNotice(
-      lang === 'ar'
-        ? 'تم إلغاء ربط البصمة من هذا الجهاز.'
-        : 'Fingerprint unlinked from this device.'
-    );
-  }, [lang]);
-
-  const handleLockVaultNow = useCallback(() => {
-    setVaultPin('');
-    setVaultPinUnlocked(false);
-    setPinError(null);
-    setBiometricNotice(null);
-    const enrolled = hasEnrolledBiometric();
-    setBiometricEnrolled(enrolled);
-    setShowManualPinInput(!enrolled);
-  }, []);
-
-  const handleVerifyVaultPin = useCallback(async () => {
-    const candidate = pinInput.trim();
-    if (!candidate) return;
-    setPinVerifying(true);
-    setPinError(null);
-    setBiometricNotice(null);
-    try {
-      const res = await fetch('/api/security/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin: candidate }),
-      });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !data.ok) {
-        setPinError(
-          data.error ||
-            (lang === 'ar' ? 'رمز الحماية غير صحيح.' : 'Invalid Vault PIN.')
-        );
-        return;
-      }
-      setVaultPin(candidate);
-      setVaultPinUnlocked(true);
-      setPinInput('');
-      setPinError(null);
-
-      if (biometricSupported && enrollBiometricAfterPin && !biometricEnrolled) {
-        setBiometricBusy(true);
-        try {
-          const enrolled = await enrollBiometricForPin(candidate, lang);
-          if (enrolled.ok) {
-            setBiometricEnrolled(true);
-            setShowManualPinInput(false);
-            setPinModalOpen(false);
-            setActionFeedback(
-              lang === 'ar'
-                ? 'تم فتح الدرع وتفعيل الدخول بالبصمة على هذا الجهاز ✓'
-                : 'Shield unlocked & Fingerprint enabled on this device ✓'
-            );
-            return;
-          }
-          setBiometricNotice(
-            enrolled.error ||
-              (lang === 'ar'
-                ? 'تم فتح الدرع بنجاح، ويمكنك تفعيل البصمة لاحقاً من نفس النافذة.'
-                : 'Shield unlocked — you can retry Fingerprint setup below.')
-          );
-          return;
-        } finally {
-          setBiometricBusy(false);
-        }
-      }
-
-      setPinModalOpen(false);
-      setActionFeedback(
-        lang === 'ar' ? 'تم فتح درع التداول بنجاح ✓' : 'Trading Shield unlocked ✓'
-      );
-    } catch {
-      setPinError(
-        lang === 'ar'
-          ? 'تعذّر التحقق من رمز الحماية الآن.'
-          : 'Unable to verify Vault PIN right now.'
-      );
-    } finally {
-      setPinVerifying(false);
-    }
-  }, [pinInput, lang, biometricSupported, enrollBiometricAfterPin, biometricEnrolled]);
 
   const lastAutoEntryRef = useRef<number>(0);
   const scannerBusyRef = useRef<boolean>(false);
@@ -904,7 +655,7 @@ export default function App() {
     try {
       const res = await fetch('/api/binance/preflight', {
         method: 'POST',
-        headers: getVaultHeaders(),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ symbol, leverage: Math.max(5, manualLeverage) }),
       });
       const raw = await res.text();
@@ -913,13 +664,6 @@ export default function App() {
         data = JSON.parse(raw) as BinancePreflightResult & { error?: string; code?: string };
       } catch {
         throw new Error('Unexpected response from Binance pre-flight service.');
-      }
-      if (res.status === 401 && data?.code === 'VAULT_PIN_REQUIRED') {
-        setVaultPinUnlocked(false);
-        openVaultShieldModal();
-        throw new Error(
-          lang === 'ar' ? 'افتح درع التداول بالبصمة أو الرمز السري أولاً.' : 'Unlock Vault Shield first.'
-        );
       }
       if (!res.ok || !data || data.error) {
         throw new Error(data?.error || 'Binance pre-flight failed.');
@@ -1156,41 +900,29 @@ export default function App() {
     if (
       liveEpochStartMs > 0 &&
       serverAutopilot &&
-      (serverAutopilot.config.liveEpochStartMs ?? 0) === 0 &&
-      (!vaultPinRequired || vaultPinUnlocked)
+      (serverAutopilot.config.liveEpochStartMs ?? 0) === 0
     ) {
       fetch('/api/autopilot/config', {
         method: 'POST',
-        headers: getVaultHeaders(),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ liveEpochStartMs }),
       })
         .then(() => refreshServerAutopilot())
         .catch(() => undefined);
     }
-  }, [liveEpochStartMs, serverAutopilot, refreshServerAutopilot, vaultPinRequired, vaultPinUnlocked, getVaultHeaders]);
+  }, [liveEpochStartMs, serverAutopilot, refreshServerAutopilot]);
 
   const updateServerAutopilot = useCallback(
     async (patch: Partial<ServerAutopilotState['config']>) => {
-      if (vaultPinRequired && !vaultPinUnlocked) {
-        openVaultShieldModal();
-        return;
-      }
       setAutopilotBusy(true);
       try {
         const res = await fetch('/api/autopilot/config', {
           method: 'POST',
           cache: 'no-store',
-          headers: getVaultHeaders(),
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify(patch),
         });
         const data = (await res.json()) as ServerAutopilotState & { error?: string; code?: string };
-        if (res.status === 401 && data.code === 'VAULT_PIN_REQUIRED') {
-          setVaultPinUnlocked(false);
-          openVaultShieldModal();
-          throw new Error(
-            lang === 'ar' ? 'افتح درع التداول بالبصمة أو الرمز السري أولاً.' : 'Unlock Vault Shield first.'
-          );
-        }
         if (!res.ok) {
           throw new Error(data.error || 'Failed to update 24/7 autopilot');
         }
@@ -1211,7 +943,7 @@ export default function App() {
         setAutopilotBusy(false);
       }
     },
-    [lang, pushEvent, vaultPinRequired, vaultPinUnlocked, getVaultHeaders]
+    [lang, pushEvent]
   );
 
   const handleSetLiveEpoch = useCallback(
@@ -1444,7 +1176,7 @@ export default function App() {
         fetch('/api/trade/execute', {
           method: 'POST',
           cache: 'no-store',
-          headers: getVaultHeaders(),
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({
             symbol: pair,
             mode: params.mode,
@@ -1467,10 +1199,6 @@ export default function App() {
               executionStyle?: 'MAKER_LIMIT' | 'MARKET_FALLBACK' | 'MARKET';
               feeSavedUsd?: number;
             } = {};
-            if (res.status === 401) {
-              setVaultPinUnlocked(false);
-              openVaultShieldModal();
-            }
             try {
               payload = JSON.parse(raw) as typeof payload;
             } catch {
@@ -1585,7 +1313,7 @@ export default function App() {
         fetch('/api/trade/close', {
           method: 'POST',
           cache: 'no-store',
-          headers: getVaultHeaders(),
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({ symbol: realTarget.symbol }),
         })
           .then(async (res) => {
@@ -1595,10 +1323,6 @@ export default function App() {
               payload = JSON.parse(raw) as { error?: string; code?: string };
             } catch {
               throw new Error(`Close bridge HTTP ${res.status}`);
-            }
-            if (res.status === 401 && payload.code === 'VAULT_PIN_REQUIRED') {
-              setVaultPinUnlocked(false);
-              openVaultShieldModal();
             }
             if (!res.ok) throw new Error(payload.error || 'Failed to close real position');
             pushEvent(
@@ -2954,70 +2678,8 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: Quick Biometric Vault + Widget + PWA Install + Primary Automation CTA */}
+        {/* Zone 3: Quick Widget + PWA Install + Primary Automation CTA */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {vaultPinRequired && (
-            <button
-              type="button"
-              disabled={biometricBusy}
-              onClick={() => {
-                if (!vaultPinUnlocked && biometricEnrolled) {
-                  void handleUnlockWithBiometric();
-                } else {
-                  openVaultShieldModal();
-                }
-              }}
-              className={`flex items-center justify-center gap-1 min-h-[36px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                vaultPinUnlocked
-                  ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-400/35 text-emerald-300'
-                  : biometricEnrolled
-                    ? 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-400/45 text-cyan-200 shadow-[0_0_16px_-4px_rgba(34,211,238,0.55)]'
-                    : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-200'
-              }`}
-              title={
-                vaultPinUnlocked
-                  ? lang === 'ar'
-                    ? 'إدارة درع البصمة وقفل التداول'
-                    : 'Manage Fingerprint & Trading Shield'
-                  : biometricEnrolled
-                    ? lang === 'ar'
-                      ? 'دخول فوري بالبصمة / FaceID'
-                      : '1-Tap Fingerprint / FaceID Unlock'
-                    : lang === 'ar'
-                      ? 'فك قفل درع التداول وتفعيل البصمة'
-                      : 'Unlock Trading Shield & Enable Fingerprint'
-              }
-            >
-              {biometricEnrolled || (!vaultPinUnlocked && biometricSupported) ? (
-                <Fingerprint className="w-3.5 h-3.5" />
-              ) : vaultPinUnlocked ? (
-                <LockOpen className="w-3.5 h-3.5" />
-              ) : (
-                <Lock className="w-3.5 h-3.5" />
-              )}
-              <span className="hidden sm:inline">
-                {biometricBusy
-                  ? lang === 'ar'
-                    ? 'جاري...'
-                    : '...'
-                  : vaultPinUnlocked
-                    ? lang === 'ar'
-                      ? biometricEnrolled
-                        ? 'البصمة ✓'
-                        : 'مفتوح'
-                      : biometricEnrolled
-                        ? 'Bio ✓'
-                        : 'Open'
-                    : biometricEnrolled
-                      ? lang === 'ar'
-                        ? 'بصمة'
-                        : 'Touch ID'
-                      : lang === 'ar'
-                        ? 'الدرع'
-                        : 'Shield'}
-              </span>
-            </button>
-          )}
 
           <button
             type="button"
@@ -3276,10 +2938,6 @@ export default function App() {
                 executionTarget={executionTarget}
                 binanceConnected={Boolean(binanceStatus?.connected)}
                 liveEpochStartMs={liveEpochStartMs}
-                vaultPinRequired={vaultPinRequired}
-                vaultPinUnlocked={vaultPinUnlocked}
-                biometricEnrolled={biometricEnrolled}
-                onOpenPinModal={openVaultShieldModal}
                 onToggleServerAutopilot={handleToggleServerAutopilot}
                 onToggleMakerFirst={handleToggleMakerFirst}
                 onSetLiveEpoch={handleSetLiveEpoch}
@@ -3958,310 +3616,6 @@ export default function App() {
           onExitToTerminal={() => setObsidianWidgetOpen(false)}
           onClosePosition={closePosition}
         />
-      )}
-
-      {/* Obsidian Biometric Fingerprint / FaceID & Server Vault Shield Modal */}
-      {pinModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#020307]/85 backdrop-blur-md">
-          <div className="w-full max-w-sm rounded-3xl bg-[#060C1C]/95 border border-cyan-400/25 p-5 shadow-[0_24px_65px_-20px_rgba(34,211,238,0.35)] space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                {biometricEnrolled ? (
-                  <Fingerprint className="w-5 h-5 text-cyan-300" />
-                ) : (
-                  <ShieldCheck className="w-5 h-5 text-cyan-300" />
-                )}
-                <h3 className="text-sm font-bold text-white">
-                  {lang === 'ar'
-                    ? biometricEnrolled
-                      ? 'درع البصمة الحيوية (Biometric Vault)'
-                      : 'درع حماية السيرفر (بصمة / PIN)'
-                    : biometricEnrolled
-                      ? 'Biometric Vault Shield'
-                      : 'Server Vault Shield (Biometric / PIN)'}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPinModalOpen(false);
-                  setPinError(null);
-                  setBiometricNotice(null);
-                }}
-                className="min-w-[36px] min-h-[36px] rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 flex items-center justify-center cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {vaultPinUnlocked ? (
-              <div className="space-y-3.5">
-                <div className="flex items-center gap-2.5 rounded-2xl bg-emerald-500/10 border border-emerald-400/30 px-3.5 py-2.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
-                  <p className="text-xs text-emerald-200 font-medium">
-                    {lang === 'ar'
-                      ? 'درع التداول مفتوح حالياً ومُتحقّق منه على السيرفر.'
-                      : 'Trading Shield is unlocked and server-verified.'}
-                  </p>
-                </div>
-
-                {biometricEnrolled ? (
-                  <div className="rounded-2xl bg-cyan-500/10 border border-cyan-400/25 p-3.5 space-y-2.5">
-                    <div className="flex items-center gap-2.5">
-                      <div className="w-9 h-9 rounded-xl bg-cyan-500/20 border border-cyan-400/35 flex items-center justify-center shrink-0">
-                        <Fingerprint className="w-5 h-5 text-cyan-300" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-white">
-                          {lang === 'ar' ? 'الدخول بالبصمة مفعّل ✓' : 'Fingerprint / FaceID Active ✓'}
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          {lang === 'ar'
-                            ? 'مشفّر محلياً بمفتاح جهاز غير قابل للاستخراج'
-                            : 'Encrypted locally with a non-extractable device key'}
-                        </div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveBiometric()}
-                      className="w-full min-h-[38px] rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-400/25 text-rose-200 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>
-                        {lang === 'ar' ? 'إلغاء ربط البصمة من هذا الجهاز' : 'Unlink Fingerprint from this Device'}
-                      </span>
-                    </button>
-                  </div>
-                ) : biometricSupported ? (
-                  <button
-                    type="button"
-                    disabled={biometricBusy}
-                    onClick={() => void handleEnrollBiometricNow()}
-                    className="w-full min-h-[52px] rounded-2xl bg-gradient-to-r from-cyan-400 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 disabled:opacity-50 text-slate-950 text-xs font-bold flex items-center justify-center gap-2 shadow-[0_10px_30px_-10px_rgba(34,211,238,0.65)] transition-all cursor-pointer"
-                  >
-                    <Fingerprint className="w-5 h-5" />
-                    <span>
-                      {biometricBusy
-                        ? lang === 'ar'
-                          ? 'ضع إصبعك على مستشعر البصمة...'
-                          : 'Touch fingerprint sensor...'
-                        : lang === 'ar'
-                          ? 'تفعيل الدخول بالبصمة / FaceID الآن'
-                          : 'Enable Fingerprint / FaceID Now'}
-                    </span>
-                  </button>
-                ) : (
-                  <p className="text-[11px] text-slate-400 leading-relaxed bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2.5">
-                    {lang === 'ar'
-                      ? 'الدخول بالبصمة / FaceID يعمل مباشرة عند فتح التطبيق من رابط Render المستقل أو من التطبيق المثبّت (PWA) على موبايل أو لابتوب يدعم البصمة.'
-                      : 'Fingerprint / FaceID works directly when opened via your standalone Render URL or installed PWA on a biometric-capable device.'}
-                  </p>
-                )}
-
-                {biometricNotice && (
-                  <p className="text-xs text-cyan-200 bg-cyan-500/10 border border-cyan-400/25 rounded-xl px-3 py-2">
-                    {biometricNotice}
-                  </p>
-                )}
-                {pinError && (
-                  <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
-                    {pinError}
-                  </p>
-                )}
-
-                <div className="flex items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={handleLockVaultNow}
-                    className="flex-1 min-h-[40px] rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>{lang === 'ar' ? 'قفل الدرع الآن' : 'Lock Shield Now'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPinModalOpen(false);
-                      setPinError(null);
-                      setBiometricNotice(null);
-                    }}
-                    className="flex-1 min-h-[40px] rounded-xl bg-cyan-400/15 hover:bg-cyan-400/25 border border-cyan-400/30 text-cyan-200 text-xs font-semibold cursor-pointer"
-                  >
-                    {lang === 'ar' ? 'تم' : 'Done'}
-                  </button>
-                </div>
-              </div>
-            ) : biometricEnrolled && !showManualPinInput ? (
-              <div className="space-y-3.5">
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  {lang === 'ar'
-                    ? 'افتح درع التداول بلمسة بصمتك أو بصمة الوجه — بدون كتابة الرمز السري.'
-                    : 'Unlock your Trading Shield with Fingerprint or FaceID — no password typing needed.'}
-                </p>
-
-                <button
-                  type="button"
-                  disabled={biometricBusy}
-                  onClick={() => void handleUnlockWithBiometric()}
-                  className="group w-full min-h-[124px] rounded-2xl bg-gradient-to-b from-cyan-500/18 via-cyan-500/8 to-emerald-500/10 border border-cyan-400/45 hover:border-cyan-300 disabled:opacity-60 flex flex-col items-center justify-center gap-2.5 p-4 shadow-[0_0_34px_-10px_rgba(34,211,238,0.5)] transition-all cursor-pointer"
-                >
-                  <span className="w-14 h-14 rounded-2xl bg-cyan-400/15 border border-cyan-300/40 flex items-center justify-center group-hover:scale-105 transition-transform">
-                    <Fingerprint
-                      className={`w-8 h-8 text-cyan-300 ${biometricBusy ? 'animate-pulse' : ''}`}
-                    />
-                  </span>
-                  <span className="text-sm font-bold text-white">
-                    {biometricBusy
-                      ? lang === 'ar'
-                        ? 'ضع إصبعك على المستشعر الآن...'
-                        : 'Verify your Fingerprint / FaceID...'
-                      : lang === 'ar'
-                        ? 'اضغط للدخول بالبصمة / FaceID'
-                        : 'Tap to Unlock with Fingerprint'}
-                  </span>
-                  <span className="text-[11px] text-cyan-200/75">
-                    {lang === 'ar'
-                      ? 'تحقق عتادي آمن · يتطابق مع السيرفر لحظياً'
-                      : 'Hardware-verified · Instant server handshake'}
-                  </span>
-                </button>
-
-                {pinError && (
-                  <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
-                    {pinError}
-                  </p>
-                )}
-
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowManualPinInput(true);
-                      setPinError(null);
-                    }}
-                    className="text-xs text-slate-300 hover:text-cyan-300 underline underline-offset-4 cursor-pointer"
-                  >
-                    {lang === 'ar' ? 'أو إدخال الرمز السري يدوياً' : 'Or enter PIN manually'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveBiometric()}
-                    className="text-[11px] text-rose-300/80 hover:text-rose-200 flex items-center gap-1 cursor-pointer"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>{lang === 'ar' ? 'إزالة البصمة' : 'Unlink'}</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  {lang === 'ar'
-                    ? biometricSupported && !biometricEnrolled
-                      ? 'أدخل رمز APP_ACCESS_PIN مرة واحدة فقط لفتح الدرع وربط بصمة جهازك — بعدها ستدخل بالبصمة مباشرة.'
-                      : 'أدخل رمز الحماية المضبوط في متغير APP_ACCESS_PIN على Render للسماح بتنفيذ أو إغلاق الصفقات وتعديل البوت السحابي.'
-                    : biometricSupported && !biometricEnrolled
-                      ? 'Enter APP_ACCESS_PIN once to unlock and link your device Fingerprint / FaceID for instant future access.'
-                      : 'Enter the APP_ACCESS_PIN configured on your Render backend to authorize live trades and autopilot changes.'}
-                </p>
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleVerifyVaultPin();
-                  }}
-                  className="space-y-3"
-                >
-                  <input
-                    type="password"
-                    autoComplete="current-password"
-                    autoFocus
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value)}
-                    placeholder={lang === 'ar' ? 'أدخل رمز الحماية...' : 'Enter Vault PIN...'}
-                    className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#02050E] border border-cyan-400/25 focus:border-cyan-300 focus:outline-none text-sm font-mono-num text-white placeholder:text-slate-500"
-                  />
-
-                  {biometricSupported && !biometricEnrolled && (
-                    <label className="flex items-center gap-2.5 rounded-2xl bg-cyan-500/10 border border-cyan-400/25 px-3 py-2.5 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={enrollBiometricAfterPin}
-                        onChange={(e) => setEnrollBiometricAfterPin(e.target.checked)}
-                        className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
-                      />
-                      <Fingerprint className="w-4 h-4 text-cyan-300 shrink-0" />
-                      <span className="text-xs text-cyan-100 font-medium">
-                        {lang === 'ar'
-                          ? 'تفعيل الدخول بالبصمة / FaceID تلقائياً بعد الفتح'
-                          : 'Enable Fingerprint / FaceID automatically after unlock'}
-                      </span>
-                    </label>
-                  )}
-
-                  {biometricNotice && (
-                    <p className="text-xs text-cyan-200 bg-cyan-500/10 border border-cyan-400/25 rounded-xl px-3 py-2">
-                      {biometricNotice}
-                    </p>
-                  )}
-
-                  {pinError && (
-                    <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
-                      {pinError}
-                    </p>
-                  )}
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="submit"
-                      disabled={pinVerifying || biometricBusy || !pinInput.trim()}
-                      className="flex-1 min-h-[44px] rounded-2xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      {biometricSupported && enrollBiometricAfterPin && !biometricEnrolled && (
-                        <Fingerprint className="w-4 h-4" />
-                      )}
-                      <span>
-                        {pinVerifying
-                          ? lang === 'ar'
-                            ? 'جاري التحقق...'
-                            : 'Verifying...'
-                          : biometricBusy
-                            ? lang === 'ar'
-                              ? 'ضع إصبعك على البصمة...'
-                              : 'Touch Fingerprint...'
-                            : biometricSupported && enrollBiometricAfterPin && !biometricEnrolled
-                              ? lang === 'ar'
-                                ? 'فتح الدرع وتفعيل البصمة'
-                                : 'Unlock & Enable Fingerprint'
-                              : lang === 'ar'
-                                ? 'فتح درع التداول'
-                                : 'Unlock Trading Shield'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {biometricEnrolled && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowManualPinInput(false);
-                        setPinError(null);
-                      }}
-                      className="w-full min-h-[38px] rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-cyan-200 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Fingerprint className="w-4 h-4" />
-                      <span>
-                        {lang === 'ar' ? 'العودة للدخول بالبصمة' : 'Back to Fingerprint Unlock'}
-                      </span>
-                    </button>
-                  )}
-                </form>
-              </div>
-            )}
-          </div>
-        </div>
       )}
     </div>
   );

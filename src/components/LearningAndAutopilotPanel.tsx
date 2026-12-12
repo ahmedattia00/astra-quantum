@@ -3,10 +3,7 @@ import {
   BrainCircuit,
   ChevronDown,
   CloudCog,
-  Fingerprint,
   Flame,
-  Lock,
-  LockOpen,
   Percent,
   Power,
   ShieldAlert,
@@ -25,10 +22,6 @@ interface LearningAndAutopilotPanelProps {
   executionTarget: 'PAPER' | 'BINANCE';
   binanceConnected: boolean;
   liveEpochStartMs: number;
-  vaultPinRequired?: boolean;
-  vaultPinUnlocked?: boolean;
-  biometricEnrolled?: boolean;
-  onOpenPinModal?: () => void;
   onToggleServerAutopilot: () => void;
   onToggleMakerFirst: () => void;
   onSetLiveEpoch: (epochMs: number) => void;
@@ -52,10 +45,6 @@ export function LearningAndAutopilotPanel({
   executionTarget,
   binanceConnected,
   liveEpochStartMs,
-  vaultPinRequired = false,
-  vaultPinUnlocked = true,
-  biometricEnrolled = false,
-  onOpenPinModal,
   onToggleServerAutopilot,
   onToggleMakerFirst,
   onSetLiveEpoch,
@@ -179,53 +168,6 @@ export function LearningAndAutopilotPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Optional Render Vault PIN Lock Control (only visible when APP_ACCESS_PIN is configured on server) */}
-          {vaultPinRequired && onOpenPinModal && (
-            <button
-              type="button"
-              onClick={onOpenPinModal}
-              className={`min-h-[34px] px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors flex items-center gap-1.5 cursor-pointer ${
-                vaultPinUnlocked
-                  ? 'bg-emerald-500/12 border-emerald-400/35 text-emerald-300 hover:bg-emerald-500/20'
-                  : 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
-              }`}
-              title={
-                lang === 'ar'
-                  ? biometricEnrolled
-                    ? 'إدارة درع البصمة الحيوية للتداول'
-                    : 'حماية أوامر التداول على السيرفر بالبصمة أو رمز PIN'
-                  : biometricEnrolled
-                    ? 'Manage Biometric Trading Shield'
-                    : 'Server trade execution Biometric / PIN shield'
-              }
-            >
-              {biometricEnrolled ? (
-                <Fingerprint className="w-3.5 h-3.5" />
-              ) : vaultPinUnlocked ? (
-                <LockOpen className="w-3.5 h-3.5" />
-              ) : (
-                <Lock className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {vaultPinUnlocked
-                  ? lang === 'ar'
-                    ? biometricEnrolled
-                      ? 'درع البصمة مفتوح'
-                      : 'درع PIN مفتوح'
-                    : biometricEnrolled
-                      ? 'Biometric Open'
-                      : 'PIN Unlocked'
-                  : lang === 'ar'
-                    ? biometricEnrolled
-                      ? 'دخول بالبصمة'
-                      : 'فك قفل الدرع'
-                    : biometricEnrolled
-                      ? 'Unlock Biometric'
-                      : 'Unlock Shield'}
-              </span>
-            </button>
-          )}
-
           {/* Maker-First Toggle */}
           <button
             type="button"

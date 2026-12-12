@@ -41,35 +41,21 @@ app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// ===== VAULT PIN PROTECTION, BRUTE-FORCE GUARD & PER-IP WRITE RATE LIMITER =====
-const MAX_SIGNED_REQUESTS_PER_MIN = 35;
+// ===== BINANCE EXECUTION SAFETY GUARDS & PER-IP WRITE RATE LIMITER =====
+const MAX_SIGNED_REQUESTS_PER_MIN = 75;
 const signedRequestTimestamps: number[] = [];
 const symbolTradeLock = new Map<string, number>();
-const pinFailedAttempts = new Map<string, { count: number; lockUntil: number }>();
 const writeRateMap = new Map<string, number[]>();
-
-function getVaultPin(): string {
-  return (process.env.APP_ACCESS_PIN ?? '').trim();
-}
 
 function getClientIp(req: Request): string {
   return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
-}
-
-function isValidVaultPin(candidate: string): boolean {
-  const configured = getVaultPin();
-  if (!configured) return true;
-  if (!candidate) return false;
-  const a = crypto.createHash('sha256').update(candidate).digest();
-  const b = crypto.createHash('sha256').update(configured).digest();
-  return crypto.timingSafeEqual(a, b);
 }
 
 function tradeRateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
   const ip = getClientIp(req);
   const now = Date.now();
   const windowMs = 60_000;
-  const maxRequests = 20;
+  const maxRequests = 40;
   const recent = (writeRateMap.get(ip) ?? []).filter((ts) => now - ts < windowMs);
   if (recent.length >= maxRequests) {
     res.status(429).json({
@@ -84,39 +70,6 @@ function tradeRateLimitMiddleware(req: Request, res: Response, next: NextFunctio
     const oldest = writeRateMap.keys().next().value;
     if (oldest) writeRateMap.delete(oldest);
   }
-  next();
-}
-
-function requireVaultPin(req: Request, res: Response, next: NextFunction): void {
-  const configured = getVaultPin();
-  if (!configured) {
-    next();
-    return;
-  }
-  const ip = getClientIp(req);
-  const now = Date.now();
-  const attempt = pinFailedAttempts.get(ip);
-  if (attempt && attempt.lockUntil > now) {
-    const waitSec = Math.max(1, Math.ceil((attempt.lockUntil - now) / 1000));
-    res.status(429).json({
-      error: `Too many invalid Vault PIN attempts. Locked for ${waitSec}s.`,
-      code: 'VAULT_PIN_LOCKED',
-      retryAfterSec: waitSec,
-    });
-    return;
-  }
-  const provided = String(req.header('x-vault-pin') ?? '').trim();
-  if (!isValidVaultPin(provided)) {
-    const nextCount = (attempt?.count ?? 0) + 1;
-    const lockUntil = nextCount >= 6 ? now + 5 * 60_000 : 0;
-    pinFailedAttempts.set(ip, { count: nextCount, lockUntil });
-    res.status(401).json({
-      error: 'Vault PIN is required to execute trades or modify autopilot settings.',
-      code: 'VAULT_PIN_REQUIRED',
-    });
-    return;
-  }
-  if (attempt) pinFailedAttempts.delete(ip);
   next();
 }
 
@@ -144,7 +97,7 @@ app.get('/api/security/status', (_req: Request, res: Response) => {
   const cooldownRemainingSec = Math.max(0, Math.ceil((fapiBackoffUntil - now) / 1000));
   const publicUrl = (process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || '').trim();
   res.json({
-    pinRequired: Boolean(getVaultPin()),
+    pinRequired: false,
     signedRequestsLastMin: getSignedRequestCountLastMin(),
     maxSignedPerMin: MAX_SIGNED_REQUESTS_PER_MIN,
     cooldownActive: cooldownRemainingSec > 0,
@@ -155,50 +108,13 @@ app.get('/api/security/status', (_req: Request, res: Response) => {
       process.env.NODE_ENV === 'production' && /^https?:\/\//i.test(publicUrl)
     ),
     protections: {
-      vaultPin: Boolean(getVaultPin()),
+      vaultPin: false,
       rateLimiter: true,
       orderIdempotency: true,
       binanceBudgetGovernor: true,
       exposureShieldPct: 60,
     },
   });
-});
-
-app.post('/api/security/verify', tradeRateLimitMiddleware, (req: Request, res: Response) => {
-  const configured = getVaultPin();
-  if (!configured) {
-    res.json({ ok: true, verified: true, pinRequired: false });
-    return;
-  }
-  const ip = getClientIp(req);
-  const now = Date.now();
-  const attempt = pinFailedAttempts.get(ip);
-  if (attempt && attempt.lockUntil > now) {
-    const waitSec = Math.max(1, Math.ceil((attempt.lockUntil - now) / 1000));
-    res.status(429).json({
-      ok: false,
-      verified: false,
-      error: `Too many invalid attempts. Try again in ${waitSec}s.`,
-      retryAfterSec: waitSec,
-    });
-    return;
-  }
-  const candidate = String((req.body as Record<string, unknown>)?.pin ?? '').trim();
-  if (!isValidVaultPin(candidate)) {
-    const nextCount = (attempt?.count ?? 0) + 1;
-    const lockUntil = nextCount >= 6 ? now + 5 * 60_000 : 0;
-    pinFailedAttempts.set(ip, { count: nextCount, lockUntil });
-    res.status(401).json({
-      ok: false,
-      verified: false,
-      error: lockUntil > 0
-        ? 'PIN locked for 5 minutes due to too many failed attempts.'
-        : 'Invalid Vault PIN.',
-    });
-    return;
-  }
-  pinFailedAttempts.delete(ip);
-  res.json({ ok: true, verified: true, pinRequired: true });
 });
 
 // Allowed crypto pairs & intervals for strict input validation
@@ -3352,11 +3268,11 @@ async function handleBinanceClose(req: Request, res: Response) {
   }
 }
 
-app.post('/api/binance/close', tradeRateLimitMiddleware, requireVaultPin, handleBinanceClose);
-app.post('/api/trade/close', tradeRateLimitMiddleware, requireVaultPin, handleBinanceClose);
+app.post('/api/binance/close', tradeRateLimitMiddleware, handleBinanceClose);
+app.post('/api/trade/close', tradeRateLimitMiddleware, handleBinanceClose);
 
 // Zero-Cost Real Binance Futures Pre-Flight Diagnostic (verifies canTrade, real balance, exchange MIN_NOTIONAL/LOT_SIZE, position mode, & signed write permission without opening any position!)
-app.post('/api/binance/preflight', tradeRateLimitMiddleware, requireVaultPin, async (req: Request, res: Response) => {
+app.post('/api/binance/preflight', tradeRateLimitMiddleware, async (req: Request, res: Response) => {
   const cfg = getBinanceConfig();
   const body = (req.body ?? {}) as Record<string, unknown>;
   const symbol = validateSymbol(body?.symbol ?? 'SOLUSDT') ?? 'SOLUSDT';
@@ -4409,7 +4325,7 @@ app.get('/api/autopilot/state', async (_req: Request, res: Response) => {
   res.json(state);
 });
 
-app.post('/api/autopilot/config', tradeRateLimitMiddleware, requireVaultPin, async (req: Request, res: Response) => {
+app.post('/api/autopilot/config', tradeRateLimitMiddleware, async (req: Request, res: Response) => {
   const cfg = getBinanceConfig();
   const body = (req.body ?? {}) as Record<string, unknown>;
   const allowedPaces = new Set<HarvestPace>(['AUTO', 'SNIPER_15X', 'SCALP', 'SWING']);
@@ -4474,8 +4390,8 @@ app.post('/api/autopilot/config', tradeRateLimitMiddleware, requireVaultPin, asy
   res.json(state);
 });
 
-app.post('/api/binance/order', tradeRateLimitMiddleware, requireVaultPin, handleBinanceOrder);
-app.post('/api/trade/execute', tradeRateLimitMiddleware, requireVaultPin, handleBinanceOrder);
+app.post('/api/binance/order', tradeRateLimitMiddleware, handleBinanceOrder);
+app.post('/api/trade/execute', tradeRateLimitMiddleware, handleBinanceOrder);
 
 // Guarantee /api/* ALWAYS responds with valid JSON (never falls through to HTML <!doctype ...>)
 app.all('/api/*', (_req: Request, res: Response) => {
