@@ -519,8 +519,39 @@ export function ObsidianMaskedChart({
               }
             }
 
-            // 4. Classical Target & Breakout Lines (viewport-clamped with anti-overlap)
-            let lastBreakY: number | null = null;
+            // 4. Classical Target & Breakout Lines (viewport-clamped with full 2D anti-overlap registry)
+            const placedLabels: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+            const placeNonOverlappingLabel = (
+              rawX: number,
+              rawY: number,
+              width: number,
+              height = 12,
+              preferBelow = false
+            ): { x: number; y: number } => {
+              const x = Math.max(6, Math.min(plotW - width - 6, rawX));
+              let y = Math.max(height + 2, Math.min(plotH - 6, rawY));
+              const overlaps = (cx: number, cy: number) =>
+                placedLabels.some(
+                  (r) =>
+                    cx < r.x2 + 4 &&
+                    cx + width > r.x1 - 4 &&
+                    cy - height < r.y2 + 2 &&
+                    cy > r.y1 - 2
+                );
+              const offsets = preferBelow
+                ? [0, 14, -14, 28, -28, 42, -42]
+                : [0, -14, 14, -28, 28, -42, 42];
+              for (const dy of offsets) {
+                const candY = Math.max(height + 2, Math.min(plotH - 6, y + dy));
+                if (!overlaps(x, candY)) {
+                  y = candY;
+                  break;
+                }
+              }
+              placedLabels.push({ x1: x, y1: y - height, x2: x + width, y2: y });
+              return { x, y };
+            };
+
             if (st.showPatterns && lastX !== null) {
               const targetY = toY(patterns.breakoutTargetPrice);
               const breakY = toY(patterns.breakoutLevel);
@@ -541,11 +572,11 @@ export function ObsidianMaskedChart({
                   ctx.font = '600 8.5px "JetBrains Mono", monospace';
                   const bTxt = `BREAK $${formatPrice(patterns.breakoutLevel)}`;
                   const bw = ctx.measureText(bTxt).width;
-                  const bx = Math.max(6, Math.min(plotW - bw - 6, lastX + 6));
-                  const by = Math.max(12, Math.min(plotH - 6, breakY - 3));
-                  lastBreakY = by;
-                  ctx.fillStyle = 'rgba(251, 191, 36, 0.88)';
-                  ctx.fillText(bTxt, bx, by);
+                  const pos = placeNonOverlappingLabel(lastX + 6, breakY + 12, bw + 6, 12, true);
+                  ctx.fillStyle = 'rgba(6, 10, 18, 0.78)';
+                  ctx.fillRect(pos.x - 3, pos.y - 10, bw + 6, 12);
+                  ctx.fillStyle = 'rgba(251, 191, 36, 0.92)';
+                  ctx.fillText(bTxt, pos.x, pos.y);
                 }
               }
 
@@ -564,16 +595,14 @@ export function ObsidianMaskedChart({
                 ctx.restore();
 
                 ctx.font = '700 9px "JetBrains Mono", monospace';
-                ctx.fillStyle = targetColor;
                 const moveSign = patterns.measuredMovePct >= 0 ? '+' : '';
                 const label = `TGT $${formatPrice(patterns.breakoutTargetPrice)} (${moveSign}${patterns.measuredMovePct}%)`;
                 const tw = ctx.measureText(label).width;
-                const tx = Math.max(6, Math.min(plotW - tw - 6, lastX + 6));
-                let ty = Math.max(12, Math.min(plotH - 6, targetY - 5));
-                if (lastBreakY !== null && Math.abs(ty - lastBreakY) < 13) {
-                  ty = ty >= lastBreakY ? Math.min(plotH - 6, lastBreakY + 13) : Math.max(12, lastBreakY - 13);
-                }
-                ctx.fillText(label, tx, ty);
+                const pos = placeNonOverlappingLabel(lastX + 6, targetY - 5, tw + 6, 12, false);
+                ctx.fillStyle = 'rgba(6, 10, 18, 0.78)';
+                ctx.fillRect(pos.x - 3, pos.y - 10, tw + 6, 12);
+                ctx.fillStyle = targetColor;
+                ctx.fillText(label, pos.x, pos.y);
               }
             }
 
@@ -636,16 +665,17 @@ export function ObsidianMaskedChart({
                       : '#22D3EE';
                     ctx.fill();
                     if (st.size !== 'compact' || isFinal) {
+                      const txt = isFinal && st.size === 'compact' ? 'Target' : pt.label;
+                      const tw = ctx.measureText(txt).width;
+                      const pos = placeNonOverlappingLabel(pt.x - tw * 0.35, pt.y - 9, tw + 6, 12, false);
+                      ctx.fillStyle = 'rgba(6, 10, 18, 0.78)';
+                      ctx.fillRect(pos.x - 3, pos.y - 10, tw + 6, 12);
                       ctx.fillStyle = isFinal
                         ? isBull
                           ? '#34D399'
                           : '#FDA4AF'
                         : '#67E8F9';
-                      ctx.fillText(
-                        isFinal && st.size === 'compact' ? 'Target' : pt.label,
-                        pt.x - 10,
-                        pt.y - 8
-                      );
+                      ctx.fillText(txt, pos.x, pos.y);
                     }
                   }
                 }

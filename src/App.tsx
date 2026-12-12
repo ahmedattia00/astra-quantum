@@ -11,6 +11,7 @@ import {
   Sparkles,
   TrendingDown,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import type {
   BinanceBridgeStatus,
@@ -18,12 +19,14 @@ import type {
   Candle,
   CatalystIntelPayload,
   FuturesMetrics,
+  HarvestPace,
   InceptionArchive,
   Lang,
   LiveTrade,
   MarketMode,
   NavView,
   OrderBookData,
+  ServerAutopilotState,
   TickerItem,
   Timeframe,
   TradePerformanceStats,
@@ -38,8 +41,15 @@ import {
   computeTimeAdjustedVolumeRatio,
   detectBreakoutImpulse,
   evaluatePreTradeGate,
+  evaluateSniperAPlusSetup,
   resolveHarmonicDTarget,
+  selectAdaptiveTradeProfile,
 } from './lib/quantEngine';
+import {
+  buildSelfLearningProfile,
+  computeDynamicTradeMargin,
+  evaluateLearnedAdjustment,
+} from './lib/learningEngine';
 import { AmbientSpaceField } from './components/AmbientSpaceField';
 import { ObsidianKineticStrip } from './components/ObsidianKineticStrip';
 import { ObsidianTheaterMode } from './components/ObsidianTheaterMode';
@@ -50,6 +60,7 @@ import { ParticleConstellationHUD } from './components/ParticleConstellationHUD'
 import { LiveChartCanvas } from './components/LiveChartCanvas';
 import { LiveAutoTradesDock } from './components/LiveAutoTradesDock';
 import type { LiveBotEvent } from './components/LiveAutoTradesDock';
+import { LearningAndAutopilotPanel } from './components/LearningAndAutopilotPanel';
 import { OrderBookAndTape } from './components/OrderBookAndTape';
 import { ConfluenceRadar } from './components/ConfluenceRadar';
 import { CatalystIntelPanel } from './components/CatalystIntelPanel';
@@ -63,22 +74,48 @@ const PREFS_KEY = 'astral_quant_prefs_v1';
 
 interface StoredTradingPrefs {
   executionTarget: 'PAPER' | 'BINANCE';
-  harvestPace: 'SCALP' | 'SWING';
+  harvestPace: HarvestPace;
+  makerFirstEntry: boolean;
+  liveEpochStartMs: number;
 }
 
 function loadTradingPrefs(): StoredTradingPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) {
-      return { executionTarget: 'BINANCE', harvestPace: 'SWING' };
+      return {
+        executionTarget: 'BINANCE',
+        harvestPace: 'AUTO',
+        makerFirstEntry: true,
+        liveEpochStartMs: 0,
+      };
     }
     const parsed = JSON.parse(raw) as Partial<StoredTradingPrefs>;
     return {
       executionTarget: parsed.executionTarget === 'PAPER' ? 'PAPER' : 'BINANCE',
-      harvestPace: parsed.harvestPace === 'SCALP' ? 'SCALP' : 'SWING',
+      harvestPace:
+        parsed.harvestPace === 'SCALP'
+          ? 'SCALP'
+          : parsed.harvestPace === 'SWING'
+            ? 'SWING'
+            : parsed.harvestPace === 'SNIPER_15X'
+              ? 'SNIPER_15X'
+              : 'AUTO',
+      makerFirstEntry: parsed.makerFirstEntry !== false,
+      liveEpochStartMs:
+        typeof parsed.liveEpochStartMs === 'number' &&
+        Number.isFinite(parsed.liveEpochStartMs) &&
+        parsed.liveEpochStartMs > 0
+          ? Math.floor(parsed.liveEpochStartMs)
+          : 0,
     };
   } catch {
-    return { executionTarget: 'BINANCE', harvestPace: 'SWING' };
+    return {
+      executionTarget: 'BINANCE',
+      harvestPace: 'AUTO',
+      makerFirstEntry: true,
+      liveEpochStartMs: 0,
+    };
   }
 }
 
@@ -171,7 +208,11 @@ export default function App() {
   const [executionTarget, setExecutionTarget] = useState<'PAPER' | 'BINANCE'>(
     initialPrefs.executionTarget
   );
-  const [harvestPace, setHarvestPace] = useState<'SCALP' | 'SWING'>(initialPrefs.harvestPace);
+  const [harvestPace, setHarvestPace] = useState<HarvestPace>(initialPrefs.harvestPace);
+  const [makerFirstEntry, setMakerFirstEntry] = useState<boolean>(initialPrefs.makerFirstEntry);
+  const [liveEpochStartMs, setLiveEpochStartMs] = useState<number>(initialPrefs.liveEpochStartMs);
+  const [serverAutopilot, setServerAutopilot] = useState<ServerAutopilotState | null>(null);
+  const [autopilotBusy, setAutopilotBusy] = useState<boolean>(false);
   const [strictPreTradeGuard, setStrictPreTradeGuard] = useState<boolean>(true);
   const [realBinancePerf, setRealBinancePerf] = useState<
     (TradePerformanceStats & { recentClosedTrades: VaultClosedTrade[] }) | null
@@ -203,6 +244,121 @@ export default function App() {
     }
   });
   const [mobileWatchlistOpen, setMobileWatchlistOpen] = useState<boolean>(false);
+  const [vaultPinRequired, setVaultPinRequired] = useState<boolean>(false);
+  const [vaultPin, setVaultPin] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('astral_vault_pin_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [vaultPinUnlocked, setVaultPinUnlocked] = useState<boolean>(true);
+  const [pinModalOpen, setPinModalOpen] = useState<boolean>(false);
+  const [pinInput, setPinInput] = useState<string>('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinVerifying, setPinVerifying] = useState<boolean>(false);
+
+  const getVaultHeaders = useCallback((): Record<string, string> => {
+    const base: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (vaultPin) {
+      base['X-Vault-Pin'] = vaultPin;
+    }
+    return base;
+  }, [vaultPin]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/security/status', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(async (data: { pinRequired?: boolean } | null) => {
+        if (!active || !data) return;
+        const required = Boolean(data.pinRequired);
+        setVaultPinRequired(required);
+        if (!required) {
+          setVaultPinUnlocked(true);
+          return;
+        }
+        const saved = (() => {
+          try {
+            return sessionStorage.getItem('astral_vault_pin_v1') || '';
+          } catch {
+            return '';
+          }
+        })();
+        if (!saved) {
+          setVaultPinUnlocked(false);
+          return;
+        }
+        try {
+          const verifyRes = await fetch('/api/security/verify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: saved }),
+          });
+          if (!active) return;
+          if (verifyRes.ok) {
+            setVaultPinUnlocked(true);
+          } else {
+            setVaultPinUnlocked(false);
+            setVaultPin('');
+            try {
+              sessionStorage.removeItem('astral_vault_pin_v1');
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          if (active) setVaultPinUnlocked(false);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleVerifyVaultPin = useCallback(async () => {
+    const candidate = pinInput.trim();
+    if (!candidate) return;
+    setPinVerifying(true);
+    setPinError(null);
+    try {
+      const res = await fetch('/api/security/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: candidate }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setPinError(
+          data.error ||
+            (lang === 'ar' ? 'رمز الحماية غير صحيح.' : 'Invalid Vault PIN.')
+        );
+        return;
+      }
+      setVaultPin(candidate);
+      setVaultPinUnlocked(true);
+      setPinModalOpen(false);
+      setPinInput('');
+      setPinError(null);
+      try {
+        sessionStorage.setItem('astral_vault_pin_v1', candidate);
+      } catch {
+        // ignore
+      }
+    } catch {
+      setPinError(
+        lang === 'ar'
+          ? 'تعذّر التحقق من رمز الحماية الآن.'
+          : 'Unable to verify Vault PIN right now.'
+      );
+    } finally {
+      setPinVerifying(false);
+    }
+  }, [pinInput, lang]);
 
   const lastAutoEntryRef = useRef<number>(0);
   const scannerBusyRef = useRef<boolean>(false);
@@ -251,17 +407,17 @@ export default function App() {
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
 
-  // Persist Real/Virtual mode and Scalp/Swing pace so reopening restores exact user setup
+  // Persist Real/Virtual mode, pace, Maker-First entry, and Real Binance start epoch
   useEffect(() => {
     try {
       localStorage.setItem(
         PREFS_KEY,
-        JSON.stringify({ executionTarget, harvestPace })
+        JSON.stringify({ executionTarget, harvestPace, makerFirstEntry, liveEpochStartMs })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [executionTarget, harvestPace]);
+  }, [executionTarget, harvestPace, makerFirstEntry, liveEpochStartMs]);
 
   // Persist vault to localStorage
   useEffect(() => {
@@ -516,11 +672,18 @@ export default function App() {
     }
   }, []);
 
-  const refreshBinancePerformance = useCallback(async (force = false) => {
-    try {
-      const res = await fetch(
-        force ? '/api/binance/performance?force=1' : '/api/binance/performance'
-      );
+  const refreshBinancePerformance = useCallback(
+    async (force = false, sinceOverride?: number) => {
+      try {
+        const effectiveSince =
+          typeof sinceOverride === 'number' ? sinceOverride : liveEpochStartMs;
+        const qs = new URLSearchParams();
+        if (force) qs.set('force', '1');
+        if (effectiveSince > 0) qs.set('since', String(effectiveSince));
+        const query = qs.toString();
+        const res = await fetch(
+          query ? `/api/binance/performance?${query}` : '/api/binance/performance'
+        );
       if (res.ok) {
         const data = (await res.json()) as {
           connected?: boolean;
@@ -556,7 +719,7 @@ export default function App() {
     } catch {
       // Keep last valid real performance metrics
     }
-  }, []);
+  }, [liveEpochStartMs]);
 
   useEffect(() => {
     refreshBinanceStatus();
@@ -597,15 +760,22 @@ export default function App() {
     try {
       const res = await fetch('/api/binance/preflight', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getVaultHeaders(),
         body: JSON.stringify({ symbol, leverage: Math.max(5, manualLeverage) }),
       });
       const raw = await res.text();
-      let data: (BinancePreflightResult & { error?: string }) | null = null;
+      let data: (BinancePreflightResult & { error?: string; code?: string }) | null = null;
       try {
-        data = JSON.parse(raw) as BinancePreflightResult & { error?: string };
+        data = JSON.parse(raw) as BinancePreflightResult & { error?: string; code?: string };
       } catch {
         throw new Error('Unexpected response from Binance pre-flight service.');
+      }
+      if (res.status === 401 && data?.code === 'VAULT_PIN_REQUIRED') {
+        setVaultPinUnlocked(false);
+        setPinModalOpen(true);
+        throw new Error(
+          lang === 'ar' ? 'مطلوب إدخال رمز حماية السيرفر (PIN) أولاً.' : 'Vault PIN required.'
+        );
       }
       if (!res.ok || !data || data.error) {
         throw new Error(data?.error || 'Binance pre-flight failed.');
@@ -793,33 +963,188 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [executionTarget, binanceStatus?.configured, refreshBinancePositions]);
 
-  // Unified active positions & closed ledger (Real synced Binance Futures OR Virtual live)
+  // Unified active positions & 100% STRICTLY ISOLATED closed ledger (Real Binance NEVER mixes with Paper Sim!)
   const isRealModeActive = executionTarget === 'BINANCE' && Boolean(binanceStatus?.configured);
   const displayedPositions = useMemo(
     () => (isRealModeActive ? realBinancePositions : positions),
     [isRealModeActive, realBinancePositions, positions]
   );
   const displayedClosedTrades = useMemo(
-    () =>
-      isRealModeActive && realBinancePerf
-        ? realBinancePerf.recentClosedTrades
-        : closedTrades,
+    () => (isRealModeActive ? realBinancePerf?.recentClosedTrades ?? [] : closedTrades),
     [isRealModeActive, realBinancePerf, closedTrades]
   );
 
-  // Unified Performance Metrics: Win Rate %, Avg Win $, Avg Loss $, Realized PnL
+  // Bayesian Self-Learning Calibration Profile (strictly isolated per mode: Real Binance OR Paper Sim)
+  const learningProfile = useMemo(
+    () => buildSelfLearningProfile(displayedClosedTrades),
+    [displayedClosedTrades]
+  );
+
+  // Poll 24/7 Server-Side Autonomous Quant Autopilot state (strictly OFF by default until user enables)
+  const refreshServerAutopilot = useCallback(async () => {
+    try {
+      const res = await fetch('/api/autopilot/state', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as ServerAutopilotState;
+      if (data && data.config) {
+        setServerAutopilot(data);
+        if (
+          typeof data.config.liveEpochStartMs === 'number' &&
+          data.config.liveEpochStartMs > 0 &&
+          liveEpochStartMs === 0
+        ) {
+          setLiveEpochStartMs(data.config.liveEpochStartMs);
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [liveEpochStartMs]);
+
+  useEffect(() => {
+    refreshServerAutopilot();
+    const timer = window.setInterval(refreshServerAutopilot, 20_000);
+    return () => window.clearInterval(timer);
+  }, [refreshServerAutopilot]);
+
+  // Restore saved Real Binance start epoch on server if server restarted cleanly
+  useEffect(() => {
+    if (
+      liveEpochStartMs > 0 &&
+      serverAutopilot &&
+      (serverAutopilot.config.liveEpochStartMs ?? 0) === 0 &&
+      (!vaultPinRequired || vaultPinUnlocked)
+    ) {
+      fetch('/api/autopilot/config', {
+        method: 'POST',
+        headers: getVaultHeaders(),
+        body: JSON.stringify({ liveEpochStartMs }),
+      })
+        .then(() => refreshServerAutopilot())
+        .catch(() => undefined);
+    }
+  }, [liveEpochStartMs, serverAutopilot, refreshServerAutopilot, vaultPinRequired, vaultPinUnlocked, getVaultHeaders]);
+
+  const updateServerAutopilot = useCallback(
+    async (patch: Partial<ServerAutopilotState['config']>) => {
+      if (vaultPinRequired && !vaultPinUnlocked) {
+        setPinModalOpen(true);
+        return;
+      }
+      setAutopilotBusy(true);
+      try {
+        const res = await fetch('/api/autopilot/config', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: getVaultHeaders(),
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json()) as ServerAutopilotState & { error?: string; code?: string };
+        if (res.status === 401 && data.code === 'VAULT_PIN_REQUIRED') {
+          setVaultPinUnlocked(false);
+          setPinModalOpen(true);
+          throw new Error(
+            lang === 'ar' ? 'مطلوب إدخال رمز حماية السيرفر (PIN) أولاً.' : 'Vault PIN required.'
+          );
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to update 24/7 autopilot');
+        }
+        setServerAutopilot(data);
+        if (typeof patch.enabled === 'boolean') {
+          const msgAr = patch.enabled
+            ? 'تم تشغيل القناص السحابي 24/7 على السيرفر — يعمل تلقائياً حتى عند إغلاق الهاتف أو المتصفح'
+            : 'تم إيقاف القناص السحابي 24/7 على السيرفر';
+          const msgEn = patch.enabled
+            ? '24/7 Server Autopilot ENABLED — runs autonomously even when browser/phone is closed'
+            : '24/7 Server Autopilot DISABLED';
+          setActionFeedback(lang === 'ar' ? msgAr : msgEn);
+          pushEvent('SCAN', msgAr, msgEn);
+        }
+      } catch (err) {
+        setActionFeedback(err instanceof Error ? err.message : 'Autopilot config error');
+      } finally {
+        setAutopilotBusy(false);
+      }
+    },
+    [lang, pushEvent, vaultPinRequired, vaultPinUnlocked, getVaultHeaders]
+  );
+
+  const handleSetLiveEpoch = useCallback(
+    async (epochMs: number) => {
+      const cleanTs = epochMs > 0 ? Math.floor(epochMs) : 0;
+      setLiveEpochStartMs(cleanTs);
+      await updateServerAutopilot({ liveEpochStartMs: cleanTs });
+      await refreshBinancePerformance(true, cleanTs);
+      const msgAr =
+        cleanTs > 0
+          ? 'تم فصل السجل بنجاح — الإحصائيات والتعلّم الذاتي تحسب صفقات باينانس الحقيقية من هذه اللحظة فقط'
+          : 'تم عرض كامل سجل باينانس الحقيقي (معزول تماماً عن المحاكاة الافتراضية)';
+      const msgEn =
+        cleanTs > 0
+          ? 'Clean Real Binance epoch started — stats & self-learning now track only fresh live trades from now'
+          : 'Showing full Real Binance history (100% isolated from Paper Sim)';
+      setActionFeedback(lang === 'ar' ? msgAr : msgEn);
+      pushEvent('SCAN', msgAr, msgEn);
+    },
+    [updateServerAutopilot, refreshBinancePerformance, lang, pushEvent]
+  );
+
+  const handleClearPaperHistory = useCallback(() => {
+    setClosedTrades([]);
+    const msgAr = 'تم مسح سجل صفقات المحاكاة الافتراضية فقط (سجل باينانس الحقيقي لم يتأثر)';
+    const msgEn = 'Cleared Virtual Paper closed history only (Real Binance ledger untouched)';
+    setActionFeedback(lang === 'ar' ? msgAr : msgEn);
+    pushEvent('SCAN', msgAr, msgEn);
+  }, [lang, pushEvent]);
+
+  const handleToggleServerAutopilot = useCallback(() => {
+    const nextEnabled = !serverAutopilot?.config.enabled;
+    updateServerAutopilot({
+      enabled: nextEnabled,
+      pace: harvestPace,
+      marginUsd: orderMarginUsd,
+      maxLeverageCap: vaultConfig.maxLeverageCap,
+      allowShorts: vaultConfig.allowShorts,
+      minConviction: vaultConfig.minConviction,
+      makerFirst: makerFirstEntry,
+      liveEpochStartMs,
+    });
+  }, [
+    serverAutopilot?.config.enabled,
+    updateServerAutopilot,
+    harvestPace,
+    orderMarginUsd,
+    vaultConfig.maxLeverageCap,
+    vaultConfig.allowShorts,
+    vaultConfig.minConviction,
+    makerFirstEntry,
+    liveEpochStartMs,
+  ]);
+
+  const handleToggleMakerFirst = useCallback(() => {
+    setMakerFirstEntry((prev) => {
+      const next = !prev;
+      if (serverAutopilot?.config.enabled) {
+        updateServerAutopilot({ makerFirst: next });
+      }
+      return next;
+    });
+  }, [serverAutopilot?.config.enabled, updateServerAutopilot]);
+
+  // Unified Performance Metrics: 100% Strictly Isolated per Mode (Real Binance NEVER falls back to Paper!)
   const activePerformance = useMemo<TradePerformanceStats>(() => {
-    if (isRealModeActive && realBinancePerf) {
+    if (isRealModeActive) {
       return {
-        totalRealizedPnlUsd: realBinancePerf.totalRealizedPnlUsd,
-        todayRealizedPnlUsd: realBinancePerf.todayRealizedPnlUsd,
-        winRatePct: realBinancePerf.winRatePct,
-        avgWinUsd: realBinancePerf.avgWinUsd,
-        avgLossUsd: realBinancePerf.avgLossUsd,
-        profitFactor: realBinancePerf.profitFactor,
-        totalTrades: realBinancePerf.totalTrades,
-        wins: realBinancePerf.wins,
-        losses: realBinancePerf.losses,
+        totalRealizedPnlUsd: realBinancePerf?.totalRealizedPnlUsd ?? 0,
+        todayRealizedPnlUsd: realBinancePerf?.todayRealizedPnlUsd ?? 0,
+        winRatePct: realBinancePerf?.winRatePct ?? 0,
+        avgWinUsd: realBinancePerf?.avgWinUsd ?? 0,
+        avgLossUsd: realBinancePerf?.avgLossUsd ?? 0,
+        profitFactor: realBinancePerf?.profitFactor ?? 0,
+        totalTrades: realBinancePerf?.totalTrades ?? 0,
+        wins: realBinancePerf?.wins ?? 0,
+        losses: realBinancePerf?.losses ?? 0,
         isRealExchange: true,
       };
     }
@@ -852,16 +1177,27 @@ export default function App() {
     };
   }, [isRealModeActive, realBinancePerf, closedTrades]);
 
-  // Daily Circuit Breaker Metrics (Today's Realized PnL, % vs Equity, Consecutive Losses)
+  // Daily Circuit Breaker Metrics (Strictly isolated to Active Mode's ledger & equity!)
   const circuitMetrics = useMemo(() => {
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
-    const dayStartMs = Math.max(startOfDay.getTime(), breakerBypassedAt);
+    const dayStartMs = Math.max(
+      startOfDay.getTime(),
+      breakerBypassedAt,
+      isRealModeActive ? liveEpochStartMs : 0
+    );
 
-    const todayTrades = closedTrades.filter((tr) => tr.closedAt >= dayStartMs);
+    const todayTrades = displayedClosedTrades.filter((tr) => tr.closedAt >= dayStartMs);
     const todayPnlUsd = todayTrades.reduce((s, tr) => s + tr.pnlUsd, 0);
-    const lockedMargin = positions.reduce((s, p) => s + p.marginUsd, 0);
-    const baseEquity = Math.max(10, balanceUsd + lockedMargin - todayPnlUsd);
+    const lockedMargin = displayedPositions.reduce((s, p) => s + p.marginUsd, 0);
+    const modeEquity = isRealModeActive
+      ? Math.max(
+          5,
+          (binanceStatus?.futuresWalletBalance ?? 0) +
+            (binanceStatus?.futuresUnrealizedProfit ?? 0)
+        )
+      : Math.max(10, balanceUsd + lockedMargin);
+    const baseEquity = Math.max(5, modeEquity - todayPnlUsd);
     const todayPnlPct = (todayPnlUsd / baseEquity) * 100;
 
     let consecutiveLosses = 0;
@@ -895,9 +1231,13 @@ export default function App() {
       trippedReason,
     };
   }, [
-    closedTrades,
+    displayedClosedTrades,
+    displayedPositions,
+    isRealModeActive,
+    liveEpochStartMs,
     breakerBypassedAt,
-    positions,
+    binanceStatus?.futuresWalletBalance,
+    binanceStatus?.futuresUnrealizedProfit,
     balanceUsd,
     vaultConfig.dailyMaxLossPct,
     vaultConfig.dailyProfitTargetPct,
@@ -931,6 +1271,7 @@ export default function App() {
       takeProfit: number;
       conviction: number;
       strategyName: string;
+      partialTpPrice?: number;
     }) => {
       const pair = params.targetSymbol ?? symbol;
       const minRequiredMargin = params.mode === 'FUTURES' ? 2 : 5;
@@ -959,10 +1300,7 @@ export default function App() {
         fetch('/api/trade/execute', {
           method: 'POST',
           cache: 'no-store',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
+          headers: getVaultHeaders(),
           body: JSON.stringify({
             symbol: pair,
             mode: params.mode,
@@ -971,16 +1309,24 @@ export default function App() {
             leverage: lev,
             stopLoss: params.stopLoss,
             takeProfit: params.takeProfit,
+            entryType: makerFirstEntry ? 'MAKER_FIRST' : 'MARKET',
           }),
         })
           .then(async (res) => {
             const raw = await res.text();
             let payload: {
               error?: string;
+              code?: string;
               orderId?: string | number;
               bracketProtected?: boolean;
               positionMode?: string;
+              executionStyle?: 'MAKER_LIMIT' | 'MARKET_FALLBACK' | 'MARKET';
+              feeSavedUsd?: number;
             } = {};
+            if (res.status === 401) {
+              setVaultPinUnlocked(false);
+              setPinModalOpen(true);
+            }
             try {
               payload = JSON.parse(raw) as typeof payload;
             } catch {
@@ -992,13 +1338,26 @@ export default function App() {
             }
             if (!res.ok) throw new Error(payload.error || 'Binance order failed');
             failedSymbolCooldownRef.current.delete(pair);
+            const makerTagAr =
+              payload.executionStyle === 'MAKER_LIMIT'
+                ? ` · Maker (-60% عمولة${payload.feeSavedUsd ? ` / وفر $${payload.feeSavedUsd.toFixed(3)}` : ''})`
+                : payload.executionStyle === 'MARKET_FALLBACK'
+                  ? ' · تحوّل تلقائي Market'
+                  : '';
+            const makerTagEn =
+              payload.executionStyle === 'MAKER_LIMIT'
+                ? ` · Maker Limit (-60% fee${payload.feeSavedUsd ? ` / saved $${payload.feeSavedUsd.toFixed(3)}` : ''})`
+                : payload.executionStyle === 'MARKET_FALLBACK'
+                  ? ' · Market fallback'
+                  : '';
             pushEvent(
               'OPEN',
-              `تنفيذ حقيقي على باينانس: ${params.side} ${pair} (${lev}x · $${safeRealMargin.toFixed(2)}) ${payload.bracketProtected ? 'مع أوامر TP/SL محمية على السيرفر' : ''} — أمر #${payload.orderId}`,
-              `REAL Binance Fill: ${params.side} ${pair} (${lev}x · $${safeRealMargin.toFixed(2)}) ${payload.bracketProtected ? '+ Server TP/SL Brackets' : ''} — Order #${payload.orderId}`
+              `تنفيذ حقيقي على باينانس: ${params.side} ${pair} (${lev}x · $${safeRealMargin.toFixed(2)})${makerTagAr} ${payload.bracketProtected ? 'مع أوامر TP/SL محمية على السيرفر' : ''} — أمر #${payload.orderId}`,
+              `REAL Binance Fill: ${params.side} ${pair} (${lev}x · $${safeRealMargin.toFixed(2)})${makerTagEn} ${payload.bracketProtected ? '+ Server TP/SL Brackets' : ''} — Order #${payload.orderId}`
             );
             refreshBinanceStatus();
             refreshBinancePositions();
+            refreshServerAutopilot();
           })
           .catch((err) => {
             failedSymbolCooldownRef.current.set(pair, Date.now() + 45_000);
@@ -1044,6 +1403,8 @@ export default function App() {
         conviction: params.conviction,
         openedAt: Date.now(),
         strategyName: params.strategyName,
+        partialTpPrice: params.partialTpPrice,
+        partialTpTaken: false,
       };
 
       setBalanceUsd((prev) => Number((prev - params.marginUsd).toFixed(2)));
@@ -1064,8 +1425,10 @@ export default function App() {
       binanceStatus?.connected,
       binanceStatus?.futuresUsdtAvailable,
       binanceStatus?.spotUsdtFree,
+      makerFirstEntry,
       refreshBinanceStatus,
       refreshBinancePositions,
+      refreshServerAutopilot,
       pushEvent,
     ]
   );
@@ -1078,19 +1441,20 @@ export default function App() {
         fetch('/api/trade/close', {
           method: 'POST',
           cache: 'no-store',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
+          headers: getVaultHeaders(),
           body: JSON.stringify({ symbol: realTarget.symbol }),
         })
           .then(async (res) => {
             const raw = await res.text();
-            let payload: { error?: string } = {};
+            let payload: { error?: string; code?: string } = {};
             try {
-              payload = JSON.parse(raw) as { error?: string };
+              payload = JSON.parse(raw) as { error?: string; code?: string };
             } catch {
               throw new Error(`Close bridge HTTP ${res.status}`);
+            }
+            if (res.status === 401 && payload.code === 'VAULT_PIN_REQUIRED') {
+              setVaultPinUnlocked(false);
+              setPinModalOpen(true);
             }
             if (!res.ok) throw new Error(payload.error || 'Failed to close real position');
             pushEvent(
@@ -1182,20 +1546,84 @@ export default function App() {
           ? ((livePrice - pos.entryPrice) / pos.entryPrice) * 100
           : ((pos.entryPrice - livePrice) / pos.entryPrice) * 100;
 
-      // Smart Auto-Breakeven Lock: triggers at >= 45% progress to TP (min 0.16% Scalp / 0.35% Swing) or >= 0.45% raw move!
+      // Stage 1: Automatic 50% Partial Profit Harvest for Sniper / High-Leverage positions (>=10x or explicit partialTpPrice)
+      const hitPartialTarget = pos.partialTpPrice
+        ? pos.side === 'LONG'
+          ? livePrice >= pos.partialTpPrice
+          : livePrice <= pos.partialTpPrice
+        : pos.leverage >= 10 && rawMovePct >= 0.78;
+
+      if (hitPartialTarget && !pos.partialTpTaken && pos.marginUsd >= 4) {
+        const halfMargin = Number((pos.marginUsd * 0.5).toFixed(2));
+        const halfNotional = pos.notionalUsd * 0.5;
+        const halfFee = halfNotional * (pos.mode === 'FUTURES' ? 0.0005 : 0.0012);
+        const halfPnl = Number(
+          Math.max(-halfMargin, (rawMovePct / 100) * halfNotional - halfFee).toFixed(2)
+        );
+        const halfRoe = halfMargin > 0 ? Number(((halfPnl / halfMargin) * 100).toFixed(2)) : 0;
+        const lockOffset = 0.0014; // clears round-trip Taker x2 fees cleanly
+        const lockedSl =
+          pos.side === 'LONG'
+            ? pos.entryPrice * (1 + lockOffset)
+            : pos.entryPrice * (1 - lockOffset);
+
+        trailedIdsRef.current.add(pos.id);
+        setBalanceUsd((prev) => Number(Math.max(0, prev + halfMargin + halfPnl).toFixed(2)));
+        setClosedTrades((prev) => [
+          {
+            id: `${pos.id}-p50`,
+            symbol: pos.symbol,
+            mode: pos.mode,
+            side: pos.side,
+            leverage: pos.leverage,
+            marginUsd: halfMargin,
+            entryPrice: pos.entryPrice,
+            exitPrice: livePrice,
+            pnlUsd: halfPnl,
+            roePct: halfRoe,
+            openedAt: pos.openedAt,
+            closedAt: Date.now(),
+            reason: 'PARTIAL_TP_50',
+          },
+          ...prev,
+        ]);
+        setPositions((prev) =>
+          prev.map((p) =>
+            p.id === pos.id
+              ? {
+                  ...p,
+                  marginUsd: Number((p.marginUsd - halfMargin).toFixed(2)),
+                  notionalUsd: Number((p.notionalUsd - halfNotional).toFixed(2)),
+                  stopLoss: lockedSl,
+                  partialTpTaken: true,
+                }
+              : p
+          )
+        );
+        pushEvent(
+          'PROFIT',
+          `حجز 50% ربح قناص (${pos.symbol} ${pos.leverage}x): +$${halfPnl.toFixed(2)} (+${halfRoe.toFixed(1)}% ROE) وتأمين النصف المتبقي عند $${formatPrice(lockedSl)}`,
+          `Sniper 50% Partial TP (${pos.symbol} ${pos.leverage}x): +$${halfPnl.toFixed(2)} (+${halfRoe.toFixed(1)}% ROE) · Runner SL locked at $${formatPrice(lockedSl)}`
+        );
+        return;
+      }
+
+      // Stage 2: Breathing Auto-Breakeven Lock (High-leverage >=10x waits for +0.58% & locks +0.14% to avoid premature wick-outs!)
       const tpSpan =
         pos.side === 'LONG' ? pos.takeProfit - pos.entryPrice : pos.entryPrice - pos.takeProfit;
       const curGain =
         pos.side === 'LONG' ? livePrice - pos.entryPrice : pos.entryPrice - livePrice;
       const tpProgress = tpSpan > 0 ? curGain / tpSpan : 0;
-      const minMovePct = harvestPace === 'SCALP' ? 0.16 : 0.35;
-      const shouldLockBe =
-        rawMovePct >= (harvestPace === 'SCALP' ? 0.16 : 0.45) ||
-        (tpProgress >= 0.45 && rawMovePct >= minMovePct);
+      const isHighLev = pos.leverage >= 10;
+      const minMovePct = isHighLev ? 0.58 : harvestPace === 'SCALP' ? 0.22 : 0.38;
+      const shouldLockBe = isHighLev
+        ? rawMovePct >= 0.58
+        : rawMovePct >= (harvestPace === 'SCALP' ? 0.24 : 0.45) ||
+          (tpProgress >= 0.45 && rawMovePct >= minMovePct);
 
       if (shouldLockBe && !trailedIdsRef.current.has(pos.id)) {
         trailedIdsRef.current.add(pos.id);
-        const lockOffset = harvestPace === 'SCALP' ? 0.0008 : 0.0012;
+        const lockOffset = isHighLev ? 0.0014 : harvestPace === 'SCALP' ? 0.001 : 0.0012;
         const lockedSl =
           pos.side === 'LONG'
             ? pos.entryPrice * (1 + lockOffset)
@@ -1241,7 +1669,9 @@ export default function App() {
     }
 
     // 2. Live Multi-Market Automated Scanner when Auto Engine is ON
+    // Zero-duplicate guard: if 24/7 Server Autopilot is ON in Real Binance mode, let the server own real entries!
     if (!vaultConfig.autoEnabled) return;
+    if (executionTarget === 'BINANCE' && serverAutopilot?.config.enabled) return;
     const now = Date.now();
     const cooldownMs = harvestPace === 'SCALP' ? 4500 : 12000;
     if (now - lastAutoEntryRef.current < cooldownMs) return;
@@ -1304,22 +1734,71 @@ export default function App() {
       };
     };
 
-    const computeSafeAutoMargin = (execMode: MarketMode) => {
+    // Account-Wide 60% Unsecured Margin Exposure Shield (BE-secured risk-free trades don't block fresh setups!)
+    const totalModeEquity =
+      executionTarget === 'BINANCE'
+        ? Math.max(
+            realFuturesAvail,
+            (binanceStatus?.futuresWalletBalance ?? 0) +
+              (binanceStatus?.futuresUnrealizedProfit ?? 0)
+          )
+        : balanceUsd + positions.reduce((s, p) => s + p.marginUsd, 0);
+    const unsecuredMarginUsed = activePosList.reduce((sum, openPos) => {
+      const isBeSecured =
+        openPos.stopLoss > 0 &&
+        (openPos.side === 'LONG'
+          ? openPos.stopLoss >= openPos.entryPrice * 0.9999
+          : openPos.stopLoss <= openPos.entryPrice * 1.0001);
+      return isBeSecured ? sum : sum + openPos.marginUsd;
+    }, 0);
+    const maxUnsecuredBudget = totalModeEquity * 0.6;
+    const remainingUnsecuredBudget = Math.max(0, maxUnsecuredBudget - unsecuredMarginUsed);
+    if (unsecuredMarginUsed > 0 && remainingUnsecuredBudget < 2) {
+      return;
+    }
+
+    const computeSafeAutoMargin = (
+      execMode: MarketMode,
+      targetSym: string,
+      grade: 'A++' | 'A+' | 'A' | 'B+' | 'B' = 'A'
+    ) => {
       const minM = execMode === 'FUTURES' ? 2 : 5;
-      if (executionTarget === 'BINANCE') {
-        const cap = Math.max(minM, Number((realFuturesAvail * 0.78).toFixed(2)));
-        return Math.min(Math.max(minM, orderMarginUsd), cap);
-      }
-      return Math.min(
-        balanceUsd,
-        Math.max(10, Number((balanceUsd * (vaultConfig.riskPerTradePct / 100)).toFixed(2)))
+      const baseM =
+        executionTarget === 'BINANCE'
+          ? Math.max(minM, orderMarginUsd)
+          : Math.max(10, Number((balanceUsd * (vaultConfig.riskPerTradePct / 100)).toFixed(2)));
+      const rawMaxSafe =
+        executionTarget === 'BINANCE'
+          ? Math.max(minM, Number((realFuturesAvail * 0.78).toFixed(2)))
+          : balanceUsd;
+      const shieldedMaxSafe = Math.max(
+        minM,
+        Number(Math.min(rawMaxSafe, Math.max(minM, remainingUnsecuredBudget)).toFixed(2))
       );
+      return computeDynamicTradeMargin({
+        baseMarginUsd: baseM,
+        maxSafeMarginUsd: shieldedMaxSafe,
+        minMarginUsd: minM,
+        grade,
+        profile: learningProfile,
+        symbol: targetSym,
+      });
     };
 
-    // Candidate A: Active Chart Pair via 6-Factor Quant + Breakout Override + BTC Leader Compass + Flexible Sector Cap
+    // Candidate A: Active Chart Pair (In AUTO or SNIPER_15X mode, defer to unified 5m+15m+1h+Orderbook Pipeline below!)
     const symCooldownUntil = failedSymbolCooldownRef.current.get(symbol) ?? 0;
-    if (analysis && !openSet.has(symbol) && now >= symCooldownUntil) {
-      const effectiveMin = harvestPace === 'SCALP' ? Math.min(vaultConfig.minConviction, 56) : vaultConfig.minConviction;
+    const activeLearnAdj = evaluateLearnedAdjustment(learningProfile, symbol, harvestPace);
+    if (
+      harvestPace !== 'SNIPER_15X' &&
+      harvestPace !== 'AUTO' &&
+      analysis &&
+      !openSet.has(symbol) &&
+      now >= symCooldownUntil &&
+      !activeLearnAdj.blocked
+    ) {
+      const baseEffectiveMin =
+        harvestPace === 'SCALP' ? Math.min(vaultConfig.minConviction, 56) : vaultConfig.minConviction;
+      const effectiveMin = Math.max(48, Math.min(82, baseEffectiveMin - activeLearnAdj.scoreDelta));
       const chartImpulse = detectBreakoutImpulse(candles);
       const impulseActive = chartImpulse.side !== null && chartImpulse.strength >= 65;
 
@@ -1363,19 +1842,30 @@ export default function App() {
             vaultConfig.allowFutures && (analysis.recommendedMode === 'FUTURES' || !wantLong)
               ? 'FUTURES'
               : 'SPOT';
-          const lev =
+          const rawLev =
             execMode === 'SPOT'
               ? 1
               : Math.min(Math.max(5, analysis.recommendedLeverage), vaultConfig.maxLeverageCap);
-          const margin = computeSafeAutoMargin(execMode);
+          const lev =
+            execMode === 'SPOT'
+              ? 1
+              : Math.max(2, Math.min(vaultConfig.maxLeverageCap, Math.round(rawLev * activeLearnAdj.levMultiplier)));
+          const candGrade: 'A+' | 'A' | 'B+' =
+            analysis.conviction >= 78 ? 'A+' : analysis.conviction >= 66 ? 'A' : 'B+';
+          const sizing = computeSafeAutoMargin(execMode, symbol, candGrade);
+          const margin = sizing.marginUsd;
           const btcMinNotionalBlocked =
             executionTarget === 'BINANCE' &&
             execMode === 'FUTURES' &&
             symbol === 'BTCUSDT' &&
             margin * lev < 105;
 
-          const tpPct = harvestPace === 'SCALP' ? 0.0055 : Math.max(0.016, (analysis.indicators.atrPct / 100) * 2.5);
-          const slPct = harvestPace === 'SCALP' ? 0.0032 : Math.max(0.011, (analysis.indicators.atrPct / 100) * 1.5);
+          const tpPct =
+            (harvestPace === 'SCALP' ? 0.0055 : Math.max(0.016, (analysis.indicators.atrPct / 100) * 2.5)) *
+            activeLearnAdj.partialTpMultiplier;
+          const slPct =
+            (harvestPace === 'SCALP' ? 0.0032 : Math.max(0.011, (analysis.indicators.atrPct / 100) * 1.5)) *
+            activeLearnAdj.slMultiplier;
           const slPrice = wantLong ? analysis.entryPrice * (1 - slPct) : analysis.entryPrice * (1 + slPct);
           const baseTpPrice = wantLong ? analysis.entryPrice * (1 + tpPct) : analysis.entryPrice * (1 - tpPct);
           const harmonicTp = resolveHarmonicDTarget({
@@ -1487,13 +1977,22 @@ export default function App() {
       const absMom = Math.abs(tk.change24h);
       const liqBonus = Math.min(20, Math.log10(Math.max(1_000_000, tk.volume24h)) * 2.1);
       const rangeSpanPct = ((tk.high24h - tk.low24h) / tk.low24h) * 100;
+      // Skip ultra-sluggish coins (<1.35% 24h range) where exchange fees eat tight targets
+      if (strictPreTradeGuard && rangeSpanPct < 1.35) continue;
       // Boost coins moving in alignment with BTC Leader wave!
       const btcWaveBoost =
         (btcRegime === 'BULL_PUMP' && tk.change24h >= -0.5) ||
         (btcRegime === 'BEAR_DUMP' && tk.change24h <= 0.5)
           ? 14
           : 0;
-      const activityScore = absMom * 4.2 + Math.min(18, rangeSpanPct * 1.4) + liqBonus + btcWaveBoost;
+      const learnRankAdj = evaluateLearnedAdjustment(learningProfile, tk.symbol, harvestPace);
+      if (learnRankAdj.blocked) continue;
+      const activityScore =
+        absMom * 4.2 +
+        Math.min(18, rangeSpanPct * 1.4) +
+        liqBonus +
+        btcWaveBoost +
+        learnRankAdj.scoreDelta * 1.25;
 
       rankedPool.push({ ticker: tk, sectorId: secId, activityScore });
     }
@@ -1502,7 +2001,18 @@ export default function App() {
     rankedPool.sort((a, b) => b.activityScore - a.activityScore);
     const sectorQuota = new Map<string, number>();
     const candidateQueue: TickerItem[] = [];
+
+    // In AUTO or SNIPER_15X mode, prioritize the active chart symbol first if eligible
+    if (harvestPace === 'AUTO' || harvestPace === 'SNIPER_15X') {
+      const activePoolItem = rankedPool.find((item) => item.ticker.symbol === symbol);
+      if (activePoolItem) {
+        sectorQuota.set(activePoolItem.sectorId, 1);
+        candidateQueue.push(activePoolItem.ticker);
+      }
+    }
+
     for (const item of rankedPool) {
+      if (candidateQueue.some((c) => c.symbol === item.ticker.symbol)) continue;
       const count = sectorQuota.get(item.sectorId) ?? 0;
       if (count >= 2) continue;
       sectorQuota.set(item.sectorId, count + 1);
@@ -1521,6 +2031,245 @@ export default function App() {
 
         for (const ticker of candidateQueue) {
           try {
+            const execMode: MarketMode = vaultConfig.allowFutures ? 'FUTURES' : 'SPOT';
+
+            // ===== AUTO-ADAPTIVE ROUTER (Dynamically picks Sniper 10x-15x / Quant Swing / Quick Scalp per coin!) =====
+            if (harvestPace === 'AUTO') {
+              const [r5, r15, r1h, rOb] = await Promise.all([
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=5m&limit=100`),
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=15m&limit=100`),
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=1h&limit=100`),
+                fetch(`/api/market/orderbook?symbol=${encodeURIComponent(ticker.symbol)}&limit=20`).catch(() => null),
+              ]);
+              if (!r5.ok || !r15.ok || !r1h.ok) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 90_000);
+                continue;
+              }
+              const d5 = (await r5.json()) as { candles?: Candle[] };
+              const d15 = (await r15.json()) as { candles?: Candle[] };
+              const d1h = (await r1h.json()) as { candles?: Candle[] };
+              const obData = rOb && rOb.ok ? ((await rOb.json()) as OrderBookData) : null;
+              const obImbalance = typeof obData?.imbalance === 'number' ? obData.imbalance : 0;
+
+              const c5 = d5.candles ?? [];
+              const c15 = d15.candles ?? [];
+              const c1h = d1h.candles ?? [];
+              scannedLabels.push(ticker.symbol.replace('USDT', ''));
+
+              const learnAdj = evaluateLearnedAdjustment(learningProfile, ticker.symbol, harvestPace);
+              if (learnAdj.blocked) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 300_000);
+                lastRejectAr = learnAdj.noteAr;
+                lastRejectEn = learnAdj.noteEn;
+                continue;
+              }
+
+              const decision = selectAdaptiveTradeProfile({
+                symbol: ticker.symbol,
+                candles5m: c5,
+                candles15m: c15,
+                candles1h: c1h,
+                orderBookImbalance: obImbalance,
+                mode: execMode,
+                maxLeverageCap: vaultConfig.maxLeverageCap,
+                minConviction: Math.max(50, Math.min(84, vaultConfig.minConviction - learnAdj.scoreDelta)),
+                allowShorts: vaultConfig.allowShorts,
+                btcRegime,
+              });
+
+              if (!decision.approved) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 120_000);
+                lastRejectAr = `${ticker.symbol.replace('USDT', '')}: ${decision.reasonAr}`;
+                lastRejectEn = `${ticker.symbol.replace('USDT', '')}: ${decision.reasonEn}`;
+                continue;
+              }
+
+              const candSec = getCoinSector(ticker.symbol, ticker.sector);
+              const secCheck = canEnterSectorSide(
+                candSec.id,
+                decision.side,
+                decision.score,
+                decision.chosenMode === 'SNIPER_15X'
+              );
+              if (!secCheck.allowed) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 120_000);
+                lastRejectAr = `${ticker.symbol.replace('USDT', '')}: ${secCheck.reasonAr}`;
+                lastRejectEn = `${ticker.symbol.replace('USDT', '')}: ${secCheck.reasonEn}`;
+                continue;
+              }
+
+              // Apply learned SL, Partial TP & Leverage calibration + Dynamic Risk Sizing!
+              const slDist = Math.abs(decision.entryPrice - decision.stopLoss) * learnAdj.slMultiplier;
+              const calibratedSl =
+                decision.side === 'LONG' ? decision.entryPrice - slDist : decision.entryPrice + slDist;
+              const calibratedPartialTp = decision.partialTpPrice
+                ? decision.side === 'LONG'
+                  ? decision.entryPrice +
+                    Math.abs(decision.partialTpPrice - decision.entryPrice) * learnAdj.partialTpMultiplier
+                  : decision.entryPrice -
+                    Math.abs(decision.partialTpPrice - decision.entryPrice) * learnAdj.partialTpMultiplier
+                : undefined;
+              const calibratedLev =
+                execMode === 'SPOT'
+                  ? 1
+                  : Math.max(
+                      2,
+                      Math.min(vaultConfig.maxLeverageCap, Math.round(decision.leverage * learnAdj.levMultiplier))
+                    );
+
+              const sizing = computeSafeAutoMargin(
+                execMode,
+                ticker.symbol,
+                decision.grade === 'REJECT' ? 'B' : decision.grade
+              );
+              const margin = sizing.marginUsd;
+              if (
+                executionTarget === 'BINANCE' &&
+                execMode === 'FUTURES' &&
+                ticker.symbol === 'BTCUSDT' &&
+                margin * calibratedLev < 105
+              ) {
+                continue;
+              }
+
+              pushEvent(
+                'OPEN',
+                `${decision.reasonAr} · ${ticker.symbol} (${decision.side} ${calibratedLev}x) · ${sizing.reasonAr} · ${learnAdj.noteAr} · هدف $${formatPrice(decision.takeProfit)}${decision.usedHarmonicD ? ` (${decision.harmonicName})` : ''}${calibratedPartialTp ? ` · حجز 50% عند $${formatPrice(calibratedPartialTp)}` : ''}`,
+                `${decision.reasonEn} · ${ticker.symbol} (${decision.side} ${calibratedLev}x) · ${sizing.reasonEn} · ${learnAdj.noteEn} · TP $${formatPrice(decision.takeProfit)}${decision.usedHarmonicD ? ` (${decision.harmonicName})` : ''}${calibratedPartialTp ? ` · 50% TP1 $${formatPrice(calibratedPartialTp)}` : ''}`
+              );
+
+              openPosition({
+                targetSymbol: ticker.symbol,
+                side: decision.side,
+                mode: execMode,
+                leverage: calibratedLev,
+                marginUsd: margin,
+                entryPrice: decision.entryPrice,
+                stopLoss: calibratedSl,
+                takeProfit: decision.takeProfit,
+                partialTpPrice: calibratedPartialTp,
+                conviction: decision.score,
+                strategyName: decision.strategyName,
+              });
+              return;
+            }
+
+            // ===== ELITE A+ SNIPER 10x–15x PIPELINE (5m + 15m + 1h + Real Orderbook Imbalance + 50% Partial TP) =====
+            if (harvestPace === 'SNIPER_15X') {
+              const [r5, r15, r1h, rOb] = await Promise.all([
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=5m&limit=100`),
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=15m&limit=100`),
+                fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=1h&limit=100`),
+                fetch(`/api/market/orderbook?symbol=${encodeURIComponent(ticker.symbol)}&limit=20`).catch(() => null),
+              ]);
+              if (!r5.ok || !r15.ok || !r1h.ok) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 90_000);
+                continue;
+              }
+              const d5 = (await r5.json()) as { candles?: Candle[] };
+              const d15 = (await r15.json()) as { candles?: Candle[] };
+              const d1h = (await r1h.json()) as { candles?: Candle[] };
+              const obData = rOb && rOb.ok ? ((await rOb.json()) as OrderBookData) : null;
+              const obImbalance = typeof obData?.imbalance === 'number' ? obData.imbalance : 0;
+
+              const c5 = d5.candles ?? [];
+              const c15 = d15.candles ?? [];
+              const c1h = d1h.candles ?? [];
+              scannedLabels.push(ticker.symbol.replace('USDT', ''));
+
+              const learnAdj = evaluateLearnedAdjustment(learningProfile, ticker.symbol, harvestPace);
+              if (learnAdj.blocked) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 300_000);
+                lastRejectAr = learnAdj.noteAr;
+                lastRejectEn = learnAdj.noteEn;
+                continue;
+              }
+
+              const sniper = evaluateSniperAPlusSetup({
+                symbol: ticker.symbol,
+                candles5m: c5,
+                candles15m: c15,
+                candles1h: c1h,
+                orderBookImbalance: obImbalance,
+                mode: execMode,
+                maxLeverageCap: vaultConfig.maxLeverageCap,
+                allowShorts: vaultConfig.allowShorts,
+                btcRegime,
+              });
+
+              if (!sniper.approved) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 120_000);
+                lastRejectAr = `${ticker.symbol.replace('USDT', '')}: ${sniper.reasonAr}`;
+                lastRejectEn = `${ticker.symbol.replace('USDT', '')}: ${sniper.reasonEn}`;
+                continue;
+              }
+
+              const candSec = getCoinSector(ticker.symbol, ticker.sector);
+              const secCheck = canEnterSectorSide(candSec.id, sniper.side, sniper.sniperScore, true);
+              if (!secCheck.allowed) {
+                failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 120_000);
+                lastRejectAr = `${ticker.symbol.replace('USDT', '')}: ${secCheck.reasonAr}`;
+                lastRejectEn = `${ticker.symbol.replace('USDT', '')}: ${secCheck.reasonEn}`;
+                continue;
+              }
+
+              const slDist = Math.abs(sniper.entryPrice - sniper.stopLoss) * learnAdj.slMultiplier;
+              const calibratedSl =
+                sniper.side === 'LONG' ? sniper.entryPrice - slDist : sniper.entryPrice + slDist;
+              const calibratedPartialTp =
+                sniper.side === 'LONG'
+                  ? sniper.entryPrice +
+                    Math.abs(sniper.partialTpPrice - sniper.entryPrice) * learnAdj.partialTpMultiplier
+                  : sniper.entryPrice -
+                    Math.abs(sniper.partialTpPrice - sniper.entryPrice) * learnAdj.partialTpMultiplier;
+              const calibratedLev =
+                execMode === 'SPOT'
+                  ? 1
+                  : Math.max(
+                      5,
+                      Math.min(vaultConfig.maxLeverageCap, Math.round(sniper.leverage * learnAdj.levMultiplier))
+                    );
+
+              const sizing = computeSafeAutoMargin(
+                execMode,
+                ticker.symbol,
+                sniper.grade === 'REJECT' ? 'A' : sniper.grade
+              );
+              const margin = sizing.marginUsd;
+              if (
+                executionTarget === 'BINANCE' &&
+                execMode === 'FUTURES' &&
+                ticker.symbol === 'BTCUSDT' &&
+                margin * calibratedLev < 105
+              ) {
+                continue;
+              }
+
+              pushEvent(
+                'OPEN',
+                `قناص ${sniper.grade} (${sniper.sniperScore}/100) على ${ticker.symbol} برافعة ${calibratedLev}x · ${sizing.reasonAr} · سيولة دفتر ${obImbalance >= 0 ? '+' : ''}${obImbalance.toFixed(0)}% · حجز 50% عند $${formatPrice(calibratedPartialTp)} · هدف نهائي $${formatPrice(sniper.finalTpPrice)}${sniper.usedHarmonicD ? ` (${sniper.harmonicName})` : ''}`,
+                `${sniper.grade} Sniper (${sniper.sniperScore}/100) ${ticker.symbol} ${calibratedLev}x · ${sizing.reasonEn} · OB ${obImbalance >= 0 ? '+' : ''}${obImbalance.toFixed(0)}% · 50% TP1 $${formatPrice(calibratedPartialTp)} · Final TP $${formatPrice(sniper.finalTpPrice)}${sniper.usedHarmonicD ? ` (${sniper.harmonicName})` : ''}`
+              );
+
+              openPosition({
+                targetSymbol: ticker.symbol,
+                side: sniper.side,
+                mode: execMode,
+                leverage: calibratedLev,
+                marginUsd: margin,
+                entryPrice: sniper.entryPrice,
+                stopLoss: calibratedSl,
+                takeProfit: sniper.finalTpPrice,
+                partialTpPrice: calibratedPartialTp,
+                conviction: sniper.sniperScore,
+                strategyName: sniper.usedHarmonicD
+                  ? `SNIPER_${sniper.grade}_HARMONIC_D`
+                  : `SNIPER_${sniper.grade}_15X`,
+              });
+              return;
+            }
+
+            // ===== STANDARD SCALP / SWING MULTI-SECTOR PIPELINE (now enhanced with live Orderbook Wall Check!) =====
             const [r15, r1h] = await Promise.all([
               fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=15m&limit=100`),
               fetch(`/api/market/klines?symbol=${encodeURIComponent(ticker.symbol)}&interval=1h&limit=100`),
@@ -1538,7 +2287,6 @@ export default function App() {
               continue;
             }
 
-            const execMode: MarketMode = vaultConfig.allowFutures ? 'FUTURES' : 'SPOT';
             const candAnalysis = analyzeQuantSignal(c15, ticker.symbol, '15m', 0, 0, execMode);
             const h1Bias = computeHigherTimeframeBias(c1h, '1h');
             const coinImpulse = detectBreakoutImpulse(c15);
@@ -1617,29 +2365,53 @@ export default function App() {
                 : h1Bias.trend === 'BULLISH'
               : false;
 
+            const learnAdj = evaluateLearnedAdjustment(learningProfile, ticker.symbol, harvestPace);
+            if (learnAdj.blocked) {
+              failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 300_000);
+              lastRejectAr = learnAdj.noteAr;
+              lastRejectEn = learnAdj.noteEn;
+              continue;
+            }
+
             // Time-Normalized Volume check + Smart Breakout Impulse Override for lagging 1h HTF!
             const volRatio = computeTimeAdjustedVolumeRatio(c15);
             const minVolRatio = hasImpulseOverride ? 0.65 : harvestPace === 'SCALP' ? 0.7 : 0.85;
-            const minScanConviction = hasImpulseOverride
+            const baseMinScanConv = hasImpulseOverride
               ? 48
               : harvestPace === 'SCALP'
                 ? 52
                 : Math.min(vaultConfig.minConviction, 60);
+            const minScanConviction = Math.max(46, Math.min(82, baseMinScanConv - learnAdj.scoreDelta));
 
-            const lev =
+            const rawLev =
               execMode === 'SPOT'
                 ? 1
                 : Math.min(Math.max(5, candAnalysis.recommendedLeverage), vaultConfig.maxLeverageCap);
-            const margin = computeSafeAutoMargin(execMode);
+            const lev =
+              execMode === 'SPOT'
+                ? 1
+                : Math.max(2, Math.min(vaultConfig.maxLeverageCap, Math.round(rawLev * learnAdj.levMultiplier)));
+            const scanGrade: 'A+' | 'A' | 'B+' | 'B' =
+              Math.max(candAnalysis.conviction, coinImpulse.strength) >= 78
+                ? 'A+'
+                : Math.max(candAnalysis.conviction, coinImpulse.strength) >= 68
+                  ? 'A'
+                  : Math.max(candAnalysis.conviction, coinImpulse.strength) >= 58
+                    ? 'B+'
+                    : 'B';
+            const sizing = computeSafeAutoMargin(execMode, ticker.symbol, scanGrade);
+            const margin = sizing.marginUsd;
 
             const tpPct =
-              harvestPace === 'SCALP'
+              (harvestPace === 'SCALP'
                 ? 0.0055
-                : Math.max(0.016, (candAnalysis.indicators.atrPct / 100) * 2.4);
+                : Math.max(0.016, (candAnalysis.indicators.atrPct / 100) * 2.4)) *
+              learnAdj.partialTpMultiplier;
             const slPct =
-              harvestPace === 'SCALP'
+              (harvestPace === 'SCALP'
                 ? 0.0032
-                : Math.max(0.011, (candAnalysis.indicators.atrPct / 100) * 1.45);
+                : Math.max(0.011, (candAnalysis.indicators.atrPct / 100) * 1.45)) *
+              learnAdj.slMultiplier;
             const roundTripFee = execMode === 'FUTURES' ? 0.0012 : 0.0022;
             const netEdgeOk = tpPct > roundTripFee * 2.8;
 
@@ -1664,6 +2436,25 @@ export default function App() {
                   ? `${ticker.symbol.replace('USDT', '')}: vol ${volRatio.toFixed(2)}x`
                   : `${ticker.symbol.replace('USDT', '')}: conviction ${candAnalysis.conviction}%`;
               continue;
+            }
+
+            // Live Orderbook Wall Check on Finalist (prevents slamming blindly into heavy opposing walls!)
+            try {
+              const rOb = await fetch(
+                `/api/market/orderbook?symbol=${encodeURIComponent(ticker.symbol)}&limit=20`
+              );
+              if (rOb.ok) {
+                const ob = (await rOb.json()) as OrderBookData;
+                const obImb = typeof ob.imbalance === 'number' ? ob.imbalance : 0;
+                if ((wantLong && obImb < -24) || (!wantLong && obImb > 24)) {
+                  failedSymbolCooldownRef.current.set(ticker.symbol, Date.now() + 120_000);
+                  lastRejectAr = `${ticker.symbol.replace('USDT', '')}: جدار معاكس بدفتر الأوامر (${obImb.toFixed(0)}%)`;
+                  lastRejectEn = `${ticker.symbol.replace('USDT', '')}: opposing orderbook wall (${obImb.toFixed(0)}%)`;
+                  continue;
+                }
+              }
+            } catch {
+              // Non-fatal
             }
 
             // Verified setup (with BTC Leader & Breakout Impulse Override!) -> Check fast 5m/15m Harmonic D-leg TP target safely before executing!
@@ -1758,8 +2549,16 @@ export default function App() {
         if (scannedLabels.length > 0) {
           pushEvent(
             'SCAN',
-            `مسح دوّار لـ ${scannedLabels.length} عملات (${scannedLabels.join(' · ')}) — لا فرصة مكتملة الآن (${lastRejectAr}) · جارٍ التبديل للدفعة التالية`,
-            `Rotated scan across ${scannedLabels.length} pairs (${scannedLabels.join(' · ')}) — no full setup (${lastRejectEn}) · advancing queue`
+            harvestPace === 'AUTO'
+              ? `فحص ذكي تلقائي لـ ${scannedLabels.length} عملات (${scannedLabels.join(' · ')}) — لا فرصة مكتملة الآن (${lastRejectAr})`
+              : harvestPace === 'SNIPER_15X'
+                ? `فحص قناص 15x لـ ${scannedLabels.length} عملات (${scannedLabels.join(' · ')}) — لا فرصة A+ مكتملة الآن (${lastRejectAr})`
+                : `مسح دوّار لـ ${scannedLabels.length} عملات (${scannedLabels.join(' · ')}) — لا فرصة مكتملة الآن (${lastRejectAr}) · جارٍ التبديل للدفعة التالية`,
+            harvestPace === 'AUTO'
+              ? `Auto-Adaptive scan across ${scannedLabels.length} pairs (${scannedLabels.join(' · ')}) — waiting for confirmed setup (${lastRejectEn})`
+              : harvestPace === 'SNIPER_15X'
+                ? `A+ Sniper 15x scan across ${scannedLabels.length} pairs (${scannedLabels.join(' · ')}) — waiting for elite setup (${lastRejectEn})`
+                : `Rotated scan across ${scannedLabels.length} pairs (${scannedLabels.join(' · ')}) — no full setup (${lastRejectEn}) · advancing queue`
           );
         }
       })().finally(() => {
@@ -1785,6 +2584,8 @@ export default function App() {
     harvestPace,
     executionTarget,
     orderMarginUsd,
+    learningProfile,
+    serverAutopilot?.config.enabled,
     closePosition,
     openPosition,
     pushEvent,
@@ -2257,6 +3058,26 @@ export default function App() {
                 onOpenObsidianMode={() => setObsidianTheaterOpen(true)}
               />
 
+              {/* Self-Learning Calibration, Dynamic Risk Sizing, Maker-First (-60% fee) & 24/7 Server Autopilot */}
+              <LearningAndAutopilotPanel
+                lang={lang}
+                learningProfile={learningProfile}
+                serverAutopilot={serverAutopilot}
+                autopilotBusy={autopilotBusy}
+                makerFirstEntry={makerFirstEntry}
+                harvestPace={harvestPace}
+                executionTarget={executionTarget}
+                binanceConnected={Boolean(binanceStatus?.connected)}
+                liveEpochStartMs={liveEpochStartMs}
+                vaultPinRequired={vaultPinRequired}
+                vaultPinUnlocked={vaultPinUnlocked}
+                onOpenPinModal={() => setPinModalOpen(true)}
+                onToggleServerAutopilot={handleToggleServerAutopilot}
+                onToggleMakerFirst={handleToggleMakerFirst}
+                onSetLiveEpoch={handleSetLiveEpoch}
+                onClearPaperHistory={handleClearPaperHistory}
+              />
+
               {/* Quantitative Conviction, Leverage Scaling & Instant Execution Deck */}
               {analysis && (
                 <div className="obsidian-surface p-4 lg:p-5 space-y-4">
@@ -2589,8 +3410,20 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          const tpPct = harvestPace === 'SCALP' ? 0.004 : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
-                          const slPct = harvestPace === 'SCALP' ? 0.003 : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
+                          const autoSniper = harvestPace === 'AUTO' && analysis.conviction >= 74;
+                          const autoSwing = harvestPace === 'AUTO' && !autoSniper && analysis.regime === 'TRENDING';
+                          const tpPct =
+                            harvestPace === 'SNIPER_15X' || autoSniper
+                              ? 0.0165
+                              : harvestPace === 'SCALP' || (harvestPace === 'AUTO' && !autoSwing)
+                                ? 0.0062
+                                : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
+                          const slPct =
+                            harvestPace === 'SNIPER_15X' || autoSniper
+                              ? 0.006
+                              : harvestPace === 'SCALP' || (harvestPace === 'AUTO' && !autoSwing)
+                                ? 0.0038
+                                : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
                           const slPrice = analysis.entryPrice * (1 - slPct);
                           const baseTp = analysis.entryPrice * (1 + tpPct);
                           const harmonicTp = resolveHarmonicDTarget({
@@ -2611,6 +3444,10 @@ export default function App() {
                             entryPrice: analysis.entryPrice,
                             stopLoss: slPrice,
                             takeProfit: harmonicTp.takeProfit,
+                            partialTpPrice:
+                              harvestPace === 'SNIPER_15X' || autoSniper || manualLeverage >= 10
+                                ? analysis.entryPrice * 1.008
+                                : undefined,
                             conviction: analysis.conviction,
                             strategyName: harmonicTp.usedHarmonicD ? 'MANUAL_HARMONIC_D' : 'MANUAL_TERMINAL',
                           });
@@ -2625,8 +3462,20 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            const tpPct = harvestPace === 'SCALP' ? 0.004 : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
-                            const slPct = harvestPace === 'SCALP' ? 0.003 : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
+                            const autoSniper = harvestPace === 'AUTO' && analysis.conviction >= 74;
+                            const autoSwing = harvestPace === 'AUTO' && !autoSniper && analysis.regime === 'TRENDING';
+                            const tpPct =
+                              harvestPace === 'SNIPER_15X' || autoSniper
+                                ? 0.0165
+                                : harvestPace === 'SCALP' || (harvestPace === 'AUTO' && !autoSwing)
+                                  ? 0.0062
+                                  : Math.max(0.02, (analysis.indicators.atrPct / 100) * 2.6);
+                            const slPct =
+                              harvestPace === 'SNIPER_15X' || autoSniper
+                                ? 0.006
+                                : harvestPace === 'SCALP' || (harvestPace === 'AUTO' && !autoSwing)
+                                  ? 0.0038
+                                  : Math.max(0.012, (analysis.indicators.atrPct / 100) * 1.5);
                             const slPrice = analysis.entryPrice * (1 + slPct);
                             const baseTp = analysis.entryPrice * (1 - tpPct);
                             const harmonicTp = resolveHarmonicDTarget({
@@ -2647,6 +3496,10 @@ export default function App() {
                               entryPrice: analysis.entryPrice,
                               stopLoss: slPrice,
                               takeProfit: harmonicTp.takeProfit,
+                              partialTpPrice:
+                                harvestPace === 'SNIPER_15X' || autoSniper || manualLeverage >= 10
+                                  ? analysis.entryPrice * 0.992
+                                  : undefined,
                               conviction: analysis.conviction,
                               strategyName: harmonicTp.usedHarmonicD ? 'MANUAL_HARMONIC_D' : 'MANUAL_TERMINAL',
                             });
@@ -2797,6 +3650,9 @@ export default function App() {
                 refreshBinancePositions();
                 refreshBinancePerformance(true);
               }}
+              liveEpochStartMs={liveEpochStartMs}
+              onSetLiveEpoch={handleSetLiveEpoch}
+              onClearPaperHistory={handleClearPaperHistory}
               onUpdateConfig={(patch) => setVaultConfig((prev) => ({ ...prev, ...patch }))}
               onClosePosition={closePosition}
               onResetVault={(newCapitalUsd) => {
@@ -2885,6 +3741,7 @@ export default function App() {
           tickers={top100Tickers.length > 0 ? top100Tickers : tickers}
           isRealMode={isRealModeActive}
           autoEnabled={vaultConfig.autoEnabled}
+          serverAutopilotEnabled={Boolean(serverAutopilot?.config.enabled)}
           onToggleAuto={toggleAutoEngine}
           onOpenFullObsidian={() => {
             setObsidianWidgetOpen(false);
@@ -2893,6 +3750,76 @@ export default function App() {
           onExitToTerminal={() => setObsidianWidgetOpen(false)}
           onClosePosition={closePosition}
         />
+      )}
+
+      {/* Obsidian Server Vault PIN Unlock Modal (only shown on public cloud deploys when APP_ACCESS_PIN is configured) */}
+      {pinModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#020307]/85 backdrop-blur-md">
+          <div className="w-full max-w-sm rounded-3xl bg-[#060C1C]/95 border border-cyan-400/25 p-5 shadow-[0_24px_65px_-20px_rgba(34,211,238,0.35)] space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-cyan-300" />
+                <h3 className="text-sm font-bold text-white">
+                  {lang === 'ar' ? 'درع حماية السيرفر (Vault PIN)' : 'Server Vault PIN Shield'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPinModalOpen(false);
+                  setPinError(null);
+                }}
+                className="min-w-[36px] min-h-[36px] rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 flex items-center justify-center cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {lang === 'ar'
+                ? 'أدخل رمز الحماية المضبوط في متغير APP_ACCESS_PIN على Render للسماح بتنفيذ أو إغلاق الصفقات وتعديل البوت السحابي.'
+                : 'Enter the APP_ACCESS_PIN configured on your Render backend to authorize live trades and autopilot changes.'}
+            </p>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleVerifyVaultPin();
+              }}
+              className="space-y-3"
+            >
+              <input
+                type="password"
+                autoFocus
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder={lang === 'ar' ? 'أدخل رمز الحماية...' : 'Enter Vault PIN...'}
+                className="w-full min-h-[44px] px-3.5 rounded-2xl bg-[#02050E] border border-cyan-400/25 focus:border-cyan-300 focus:outline-none text-sm font-mono-num text-white placeholder:text-slate-500"
+              />
+              {pinError && (
+                <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-400/25 rounded-xl px-3 py-2">
+                  {pinError}
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={pinVerifying || !pinInput.trim()}
+                  className="flex-1 min-h-[44px] rounded-2xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 text-slate-950 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  {pinVerifying
+                    ? lang === 'ar'
+                      ? 'جاري التحقق...'
+                      : 'Verifying...'
+                    : lang === 'ar'
+                      ? 'فتح درع التداول'
+                      : 'Unlock Trading Shield'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

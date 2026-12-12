@@ -256,6 +256,639 @@ export function resolveHarmonicDTarget(params: {
   };
 }
 
+export interface SniperAPlusReport {
+  approved: boolean;
+  grade: 'A++' | 'A+' | 'A' | 'REJECT';
+  sniperScore: number; // 0-100
+  side: 'LONG' | 'SHORT';
+  leverage: number; // 10x, 12x, or 15x (capped by maxLeverageCap)
+  entryPrice: number;
+  stopLoss: number;
+  slPct: number;
+  partialTpPrice: number;
+  partialTpPct: number;
+  finalTpPrice: number;
+  finalTpPct: number;
+  usedHarmonicD: boolean;
+  harmonicName: string | null;
+  orderBookImbalance: number;
+  reasonAr: string;
+  reasonEn: string;
+}
+
+/**
+ * Institutional A+ High-Conviction Sniper Evaluator (10x–15x Leverage):
+ * Requires strict 5m + 15m + 1h triple alignment, real Orderbook liquidity support,
+ * anti-chase pullback discipline, volume confirmation, controlled 0.45%–0.75% structural SL,
+ * and 2-stage profit harvest (50% Partial TP + Harmonic D / Structural Runner TP).
+ */
+export function evaluateSniperAPlusSetup(params: {
+  symbol: string;
+  candles5m: Candle[];
+  candles15m: Candle[];
+  candles1h: Candle[];
+  orderBookImbalance: number; // -100 to +100 from live orderbook depth
+  fundingRate?: number;
+  mode: MarketMode;
+  maxLeverageCap: number;
+  allowShorts: boolean;
+  btcRegime?: 'BULL_PUMP' | 'BEAR_DUMP' | 'NEUTRAL';
+}): SniperAPlusReport {
+  const {
+    symbol,
+    candles5m,
+    candles15m,
+    candles1h,
+    orderBookImbalance,
+    fundingRate = 0,
+    mode,
+    maxLeverageCap,
+    allowShorts,
+    btcRegime = 'NEUTRAL',
+  } = params;
+
+  const reject = (
+    side: 'LONG' | 'SHORT',
+    score: number,
+    reasonAr: string,
+    reasonEn: string,
+    entryPrice = 0
+  ): SniperAPlusReport => ({
+    approved: false,
+    grade: 'REJECT',
+    sniperScore: Math.round(clamp(score, 0, 100)),
+    side,
+    leverage: 10,
+    entryPrice,
+    stopLoss: entryPrice,
+    slPct: 0.6,
+    partialTpPrice: entryPrice,
+    partialTpPct: 0.8,
+    finalTpPrice: entryPrice,
+    finalTpPct: 1.6,
+    usedHarmonicD: false,
+    harmonicName: null,
+    orderBookImbalance,
+    reasonAr,
+    reasonEn,
+  });
+
+  if (candles5m.length < 35 || candles15m.length < 35 || candles1h.length < 35) {
+    return reject('LONG', 0, 'بيانات الشموع غير مكتملة (5m/15m/1h)', 'Incomplete 5m/15m/1h candles');
+  }
+
+  const a5 = analyzeQuantSignal(candles5m, symbol, '5m', orderBookImbalance, fundingRate, mode);
+  const a15 = analyzeQuantSignal(candles15m, symbol, '15m', orderBookImbalance, fundingRate, mode);
+  const h1 = computeHigherTimeframeBias(candles1h, '1h');
+  const imp5 = detectBreakoutImpulse(candles5m);
+  const imp15 = detectBreakoutImpulse(candles15m);
+  const entryPrice = a5.entryPrice;
+
+  // 0. Slow-Mover / Fee-Drag Volatility Filter (avoid sluggish coins where spread + fees eat tight moves!)
+  if (a5.indicators.atrPct < 0.18 && a15.indicators.atrPct < 0.30) {
+    return reject(
+      a5.netBias >= 0 ? 'LONG' : 'SHORT',
+      30,
+      `تذبذب منخفض جداً (${a15.indicators.atrPct.toFixed(2)}%) — العمولة تأكل الربح`,
+      `Low volatility (${a15.indicators.atrPct.toFixed(2)}% ATR) — fee drag too high`,
+      entryPrice
+    );
+  }
+
+  // 1. Determine candidate direction from 5m + 15m agreement
+  const bullAgree = a5.netBias >= 6 && a15.netBias >= 4;
+  const bearAgree = a5.netBias <= -6 && a15.netBias <= -4;
+  const strongImpLong = imp5.side === 'LONG' && imp5.strength >= 65 && a15.netBias >= -2;
+  const strongImpShort = imp5.side === 'SHORT' && imp5.strength >= 65 && a15.netBias <= 2;
+
+  let side: 'LONG' | 'SHORT' | null = null;
+  if (bullAgree || strongImpLong) side = 'LONG';
+  else if ((bearAgree || strongImpShort) && mode === 'FUTURES' && allowShorts) side = 'SHORT';
+
+  if (!side) {
+    const guessSide: 'LONG' | 'SHORT' = a5.netBias >= 0 ? 'LONG' : 'SHORT';
+    return reject(
+      guessSide,
+      38,
+      'لا يوجد توافق ثلاثي حاسم بين 5m و 15m',
+      'No decisive 5m + 15m directional alignment',
+      entryPrice
+    );
+  }
+
+  const wantLong = side === 'LONG';
+
+  // 2. BTC Leader Compass Protection (never fire 15x against a BTC dump/pump!)
+  if ((btcRegime === 'BULL_PUMP' && !wantLong) || (btcRegime === 'BEAR_DUMP' && wantLong)) {
+    return reject(
+      side,
+      40,
+      'بوصلة البيتكوين الانفجارية معاكسة — ممنوع 15x عكس القائد',
+      'Opposes BTC Leader impulse — 15x counter-wave blocked',
+      entryPrice
+    );
+  }
+
+  // 3. 1h Higher Timeframe Alignment (only override if BOTH 5m & 15m confirm explosive breakout)
+  const h1Opposes = h1 ? (wantLong ? h1.trend === 'BEARISH' : h1.trend === 'BULLISH') : false;
+  const h1Agrees = h1 ? (wantLong ? h1.trend === 'BULLISH' : h1.trend === 'BEARISH') : false;
+  const dualBreakout =
+    imp5.side === side && imp5.strength >= 72 && imp15.side === side && imp15.strength >= 65;
+
+  if (h1Opposes && !dualBreakout) {
+    return reject(
+      side,
+      45,
+      'اتجاه فريم الساعة (1h) معاكس — القناص لا يدخل ضد الاتجاه',
+      '1h HTF opposes — A+ Sniper requires trend confluence',
+      entryPrice
+    );
+  }
+
+  // 4. Real Orderbook Liquidity Wall Protection
+  if (wantLong && orderBookImbalance < -10) {
+    return reject(
+      side,
+      46,
+      `جدار بيع في دفتر الأوامر (${orderBookImbalance.toFixed(0)}%) يمنع انطلاقة سريعة`,
+      `Opposing sell wall in orderbook (${orderBookImbalance.toFixed(0)}%) blocks fast pump`,
+      entryPrice
+    );
+  }
+  if (!wantLong && orderBookImbalance > 10) {
+    return reject(
+      side,
+      46,
+      `جدار شراء في دفتر الأوامر (+${orderBookImbalance.toFixed(0)}%) يمنع هبوطاً سريعاً`,
+      `Opposing buy wall in orderbook (+${orderBookImbalance.toFixed(0)}%) blocks fast drop`,
+      entryPrice
+    );
+  }
+
+  // 5. Anti-Chase Pullback / Retest Discipline (never chase an over-extended candle at 15x!)
+  const atr5 = Math.max(entryPrice * 0.0012, a5.indicators.atr14);
+  const signedDistEma9Atr = wantLong
+    ? (entryPrice - a5.indicators.ema9) / atr5
+    : (a5.indicators.ema9 - entryPrice) / atr5;
+
+  if (signedDistEma9Atr > 1.55) {
+    return reject(
+      side,
+      50,
+      `مطاردة شمعة ممتدة (${signedDistEma9Atr.toFixed(1)}× ATR فوق المتوسط) — انتظر إعادة الاختبار`,
+      `Over-extended chase (${signedDistEma9Atr.toFixed(1)}x ATR from EMA9) — wait for pullback`,
+      entryPrice
+    );
+  }
+  if ((wantLong && a5.indicators.rsi14 > 75) || (!wantLong && a5.indicators.rsi14 < 25)) {
+    return reject(
+      side,
+      49,
+      `تشبع حاد على فريم 5m (RSI ${a5.indicators.rsi14.toFixed(0)}) — خطر ارتداد فوري`,
+      `Extreme 5m RSI (${a5.indicators.rsi14.toFixed(0)}) — high pullback risk at 15x`,
+      entryPrice
+    );
+  }
+
+  // 6. Real Volume Participation Check (5m or 15m time-adjusted volume >= 0.90x)
+  const vol5 = computeTimeAdjustedVolumeRatio(candles5m);
+  const vol15 = computeTimeAdjustedVolumeRatio(candles15m);
+  const bestVol = Math.max(vol5, vol15);
+  if (bestVol < 0.88) {
+    return reject(
+      side,
+      52,
+      `حجم السيولة غير كافٍ لانطلاقة سريعة (${bestVol.toFixed(2)}x < 0.88x)`,
+      `Insufficient volume surge (${bestVol.toFixed(2)}x < 0.88x minimum)`,
+      entryPrice
+    );
+  }
+
+  // 7. Compute Institutional A+ Sniper Confluence Score (0-100)
+  const baseConviction = a5.conviction * 0.52 + a15.conviction * 0.48;
+  const h1Bonus = h1Agrees ? 8 : 2;
+  const obAligned = wantLong ? orderBookImbalance : -orderBookImbalance;
+  const obBonus = obAligned >= 18 ? 9 : obAligned >= 6 ? 5 : 1;
+  const sweetSpotPullback = signedDistEma9Atr >= -0.45 && signedDistEma9Atr <= 0.85;
+  const pullbackBonus = sweetSpotPullback ? 7 : 2;
+  const volBonus = bestVol >= 1.45 ? 7 : bestVol >= 1.1 ? 4 : 1;
+  const btcBonus =
+    (btcRegime === 'BULL_PUMP' && wantLong) || (btcRegime === 'BEAR_DUMP' && !wantLong) ? 5 : 0;
+
+  // Check if Harmonic D aligns with direction
+  const harmonicDirAligned =
+    a5.patterns.harmonic !== null &&
+    (wantLong
+      ? a5.patterns.harmonic.points.D.price > entryPrice
+      : a5.patterns.harmonic.points.D.price < entryPrice);
+  const harmonicBonus = harmonicDirAligned ? 4 : 0;
+
+  const sniperScore = Math.round(
+    clamp(baseConviction + h1Bonus + obBonus + pullbackBonus + volBonus + btcBonus + harmonicBonus, 0, 99)
+  );
+
+  if (sniperScore < 72) {
+    return reject(
+      side,
+      sniperScore,
+      `درجة القناص ${sniperScore}/100 أقل من معيار النخبة A (72+)`,
+      `Sniper score ${sniperScore}/100 below A-grade threshold (72+)`,
+      entryPrice
+    );
+  }
+
+  // 8. Tight Structural Stop-Loss strictly bounded to [0.45%, 0.75%] for safe 10x–15x risk control
+  const recent6 = candles5m.slice(-6);
+  const swingLow = Math.min(...recent6.map((c) => c.low));
+  const swingHigh = Math.max(...recent6.map((c) => c.high));
+  const rawStructSlPct = wantLong
+    ? (entryPrice - (swingLow - atr5 * 0.18)) / entryPrice
+    : (swingHigh + atr5 * 0.18 - entryPrice) / entryPrice;
+  const slPctDec = clamp(
+    Number.isFinite(rawStructSlPct) && rawStructSlPct > 0 ? rawStructSlPct : 0.0058,
+    0.0045,
+    0.0075
+  );
+  const stopLoss = wantLong ? entryPrice * (1 - slPctDec) : entryPrice * (1 + slPctDec);
+
+  // 9. Dynamic 10x–15x Leverage Scaling by Elite Sniper Grade
+  const grade: SniperAPlusReport['grade'] =
+    sniperScore >= 89 ? 'A++' : sniperScore >= 81 ? 'A+' : 'A';
+  const targetLev = grade === 'A++' ? 15 : grade === 'A+' ? 12 : 10;
+  // Also enforce liquidation safety ceiling so SL is always < 55% of liquidation distance
+  const liqSafeLev = Math.max(10, Math.min(15, Math.floor(0.45 / slPctDec)));
+  const leverage =
+    mode === 'SPOT' ? 1 : Math.max(10, Math.min(targetLev, liqSafeLev, Math.max(10, maxLeverageCap)));
+
+  // 10. Two-Stage Profit Targets:
+  // Stage 1 (50% Partial Harvest): +0.75% to +0.95% (+9% to +14% ROE quickly!)
+  const partialTpDec = clamp(slPctDec * 1.45, 0.0075, 0.0098);
+  const partialTpPrice = wantLong
+    ? entryPrice * (1 + partialTpDec)
+    : Math.max(0.000001, entryPrice * (1 - partialTpDec));
+
+  // Stage 2 (Final Runner Target): Prefer 5m or 15m Harmonic D leg when >= 1.25%, else 2.6x SL structural target
+  const fallbackFinalDec = clamp(slPctDec * 2.75, 0.0145, 0.0235);
+  const fallbackFinalTp = wantLong
+    ? entryPrice * (1 + fallbackFinalDec)
+    : Math.max(0.000001, entryPrice * (1 - fallbackFinalDec));
+
+  const h5 = resolveHarmonicDTarget({
+    side,
+    entryPrice,
+    stopLoss,
+    fallbackTp: fallbackFinalTp,
+    harmonic: a5.patterns.harmonic,
+    interval: '5m',
+    mode,
+    atrPct: a5.indicators.atrPct,
+  });
+  const h15 =
+    !h5.usedHarmonicD
+      ? resolveHarmonicDTarget({
+          side,
+          entryPrice,
+          stopLoss,
+          fallbackTp: fallbackFinalTp,
+          harmonic: a15.patterns.harmonic,
+          interval: '15m',
+          mode,
+          atrPct: a15.indicators.atrPct,
+        })
+      : h5;
+
+  const chosenHarmonic = h5.usedHarmonicD && h5.targetPct >= 1.2 ? h5 : h15.usedHarmonicD && h15.targetPct >= 1.2 ? h15 : null;
+  const finalTpPrice = chosenHarmonic ? chosenHarmonic.takeProfit : fallbackFinalTp;
+  const finalTpPct = Number((Math.abs(finalTpPrice - entryPrice) / entryPrice * 100).toFixed(2));
+
+  return {
+    approved: true,
+    grade,
+    sniperScore,
+    side,
+    leverage,
+    entryPrice,
+    stopLoss: Number(stopLoss.toPrecision(8)),
+    slPct: Number((slPctDec * 100).toFixed(2)),
+    partialTpPrice: Number(partialTpPrice.toPrecision(8)),
+    partialTpPct: Number((partialTpDec * 100).toFixed(2)),
+    finalTpPrice: Number(finalTpPrice.toPrecision(8)),
+    finalTpPct,
+    usedHarmonicD: Boolean(chosenHarmonic),
+    harmonicName: chosenHarmonic?.harmonicName ?? null,
+    orderBookImbalance,
+    reasonAr: `إشارة قناص ${grade} (${sniperScore}/100) · توافق 5m/15m/1h + سيولة ${orderBookImbalance >= 0 ? '+' : ''}${orderBookImbalance.toFixed(0)}% · رافعة ${leverage}x`,
+    reasonEn: `${grade} Sniper (${sniperScore}/100) · 5m/15m/1h + OB ${orderBookImbalance >= 0 ? '+' : ''}${orderBookImbalance.toFixed(0)}% · ${leverage}x`,
+  };
+}
+
+export interface AdaptiveTradeDecision {
+  approved: boolean;
+  chosenMode: 'SNIPER_15X' | 'SWING' | 'SCALP' | 'NONE';
+  chosenLabelAr: string;
+  chosenLabelEn: string;
+  grade: 'A++' | 'A+' | 'A' | 'B+' | 'B' | 'REJECT';
+  score: number;
+  side: 'LONG' | 'SHORT';
+  leverage: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  partialTpPrice?: number;
+  usedHarmonicD: boolean;
+  harmonicName: string | null;
+  strategyName: string;
+  reasonAr: string;
+  reasonEn: string;
+}
+
+/**
+ * Auto-Adaptive Strategy Router:
+ * Automatically evaluates every coin across 5m + 15m + 1h + real Orderbook liquidity + market regime,
+ * and dynamically chooses the exact optimal mode:
+ *   1. SNIPER_15X (10x–15x) — Elite A/A+/A++ triple confluence + orderbook backing + clean pullback
+ *   2. SWING (5x–8x)        — Confirmed 15m+1h directional trend with ATR room & Harmonic D target
+ *   3. SCALP (5x–7x)        — Range/squeeze fast momentum setup with quick target & tight protection
+ */
+export function selectAdaptiveTradeProfile(params: {
+  symbol: string;
+  candles5m: Candle[];
+  candles15m: Candle[];
+  candles1h: Candle[];
+  orderBookImbalance: number;
+  fundingRate?: number;
+  mode: MarketMode;
+  maxLeverageCap: number;
+  minConviction: number;
+  allowShorts: boolean;
+  btcRegime?: 'BULL_PUMP' | 'BEAR_DUMP' | 'NEUTRAL';
+}): AdaptiveTradeDecision {
+  const {
+    symbol,
+    candles5m,
+    candles15m,
+    candles1h,
+    orderBookImbalance,
+    fundingRate = 0,
+    mode,
+    maxLeverageCap,
+    minConviction,
+    allowShorts,
+    btcRegime = 'NEUTRAL',
+  } = params;
+
+  const reject = (
+    reasonAr: string,
+    reasonEn: string,
+    score = 0,
+    side: 'LONG' | 'SHORT' = 'LONG',
+    entryPrice = 0
+  ): AdaptiveTradeDecision => ({
+    approved: false,
+    chosenMode: 'NONE',
+    chosenLabelAr: 'انتظار',
+    chosenLabelEn: 'Standby',
+    grade: 'REJECT',
+    score: Math.round(clamp(score, 0, 100)),
+    side,
+    leverage: 1,
+    entryPrice,
+    stopLoss: entryPrice,
+    takeProfit: entryPrice,
+    usedHarmonicD: false,
+    harmonicName: null,
+    strategyName: 'AUTO_ADAPTIVE_HOLD',
+    reasonAr,
+    reasonEn,
+  });
+
+  if (candles5m.length < 35 || candles15m.length < 35 || candles1h.length < 35) {
+    return reject('بيانات الشموع غير مكتملة', 'Incomplete multi-timeframe candles');
+  }
+
+  // Tier 1: Check Elite A+ Sniper (10x–15x) first!
+  const sniper = evaluateSniperAPlusSetup({
+    symbol,
+    candles5m,
+    candles15m,
+    candles1h,
+    orderBookImbalance,
+    fundingRate,
+    mode,
+    maxLeverageCap,
+    allowShorts,
+    btcRegime,
+  });
+
+  if (sniper.approved) {
+    return {
+      approved: true,
+      chosenMode: 'SNIPER_15X',
+      chosenLabelAr: `قناص ${sniper.grade} (${sniper.leverage}x)`,
+      chosenLabelEn: `Sniper ${sniper.grade} (${sniper.leverage}x)`,
+      grade: sniper.grade,
+      score: sniper.sniperScore,
+      side: sniper.side,
+      leverage: sniper.leverage,
+      entryPrice: sniper.entryPrice,
+      stopLoss: sniper.stopLoss,
+      takeProfit: sniper.finalTpPrice,
+      partialTpPrice: sniper.partialTpPrice,
+      usedHarmonicD: sniper.usedHarmonicD,
+      harmonicName: sniper.harmonicName,
+      strategyName: sniper.usedHarmonicD
+        ? `AUTO_SNIPER_${sniper.grade}_HARMONIC_D`
+        : `AUTO_SNIPER_${sniper.grade}`,
+      reasonAr: `اختيار تلقائي → قناص ${sniper.grade} (${sniper.sniperScore}/100 · رافعة ${sniper.leverage}x · سيولة ${orderBookImbalance >= 0 ? '+' : ''}${orderBookImbalance.toFixed(0)}%)`,
+      reasonEn: `Auto-Routed → Sniper ${sniper.grade} (${sniper.sniperScore}/100 · ${sniper.leverage}x · OB ${orderBookImbalance >= 0 ? '+' : ''}${orderBookImbalance.toFixed(0)}%)`,
+    };
+  }
+
+  // Analyze 5m, 15m, and 1h for Tier 2 (Quant Swing) vs Tier 3 (Fast Scalp)
+  const a5 = analyzeQuantSignal(candles5m, symbol, '5m', orderBookImbalance, fundingRate, mode);
+  const a15 = analyzeQuantSignal(candles15m, symbol, '15m', orderBookImbalance, fundingRate, mode);
+  const h1 = computeHigherTimeframeBias(candles1h, '1h');
+  const imp5 = detectBreakoutImpulse(candles5m);
+  const imp15 = detectBreakoutImpulse(candles15m);
+  const entryPrice = a5.entryPrice;
+
+  // Slow-Mover / Fee-Drag Volatility Filter (skip ultra-flat coins like sluggish TRX on tight intraday moves)
+  if (a5.indicators.atrPct < 0.18 && a15.indicators.atrPct < 0.30) {
+    return reject(
+      `عملة بطيئة التذبذب (${a15.indicators.atrPct.toFixed(2)}% ATR) — الأولوية لعملات أنشط`,
+      `Sluggish volatility (${a15.indicators.atrPct.toFixed(2)}% ATR) — skipping fee-drag coin`,
+      30,
+      a15.netBias >= 0 ? 'LONG' : 'SHORT',
+      entryPrice
+    );
+  }
+
+  // Determine direction from live momentum & BTC leader compass
+  let side: 'LONG' | 'SHORT' | null = null;
+  if (imp15.side === 'LONG' && imp15.strength >= 60) side = 'LONG';
+  else if (imp15.side === 'SHORT' && imp15.strength >= 60 && mode === 'FUTURES' && allowShorts) side = 'SHORT';
+  else if (btcRegime === 'BULL_PUMP' && a15.netBias >= 3) side = 'LONG';
+  else if (btcRegime === 'BEAR_DUMP' && a15.netBias <= -3 && mode === 'FUTURES' && allowShorts) side = 'SHORT';
+  else if (a15.netBias >= 8 && a5.netBias >= 0) side = 'LONG';
+  else if (a15.netBias <= -8 && a5.netBias <= 0 && mode === 'FUTURES' && allowShorts) side = 'SHORT';
+  else if (imp5.side === 'LONG' && imp5.strength >= 64) side = 'LONG';
+  else if (imp5.side === 'SHORT' && imp5.strength >= 64 && mode === 'FUTURES' && allowShorts) side = 'SHORT';
+
+  if (!side) {
+    return reject(
+      sniper.reasonAr || 'حيادي بدون زخم واضح',
+      sniper.reasonEn || 'Neutral momentum',
+      Math.max(a5.conviction, a15.conviction),
+      a15.netBias >= 0 ? 'LONG' : 'SHORT',
+      entryPrice
+    );
+  }
+
+  const wantLong = side === 'LONG';
+
+  // Never trade against BTC Leader impulse or a heavy opposing orderbook wall
+  if ((btcRegime === 'BULL_PUMP' && !wantLong) || (btcRegime === 'BEAR_DUMP' && wantLong)) {
+    return reject('معاكس لبوصلة البيتكوين الانفجارية', 'Opposes BTC leader impulse', a15.conviction, side, entryPrice);
+  }
+  if ((wantLong && orderBookImbalance < -22) || (!wantLong && orderBookImbalance > 22)) {
+    return reject(
+      `جدار معاكس في دفتر الأوامر (${orderBookImbalance.toFixed(0)}%)`,
+      `Opposing orderbook wall (${orderBookImbalance.toFixed(0)}%)`,
+      a15.conviction,
+      side,
+      entryPrice
+    );
+  }
+
+  const h1Opposes = h1 ? (wantLong ? h1.trend === 'BEARISH' : h1.trend === 'BULLISH') : false;
+  const h1Agrees = h1 ? (wantLong ? h1.trend === 'BULLISH' : h1.trend === 'BEARISH') : false;
+  const btcSupports =
+    (btcRegime === 'BULL_PUMP' && wantLong) || (btcRegime === 'BEAR_DUMP' && !wantLong);
+  const hasImpulse =
+    (imp15.side === side && imp15.strength >= 62) ||
+    (imp5.side === side && imp5.strength >= 65) ||
+    (btcSupports && a15.netBias * (wantLong ? 1 : -1) >= 4);
+
+  const vol5 = computeTimeAdjustedVolumeRatio(candles5m);
+  const vol15 = computeTimeAdjustedVolumeRatio(candles15m);
+  const bestVol = Math.max(vol5, vol15);
+  const combinedScore = Math.round(clamp(Math.max(a15.conviction, a5.conviction, imp5.strength, imp15.strength), 0, 96));
+
+  // Tier 2: QUANT SWING (5x–8x) — Confirmed directional trend on 15m + 1h with room to run!
+  const swingThreshold = Math.min(minConviction, 60);
+  const swingQualifies =
+    !h1Opposes &&
+    (h1Agrees || a15.regime === 'TRENDING' || hasImpulse) &&
+    combinedScore >= swingThreshold &&
+    bestVol >= (hasImpulse ? 0.72 : 0.85) &&
+    a15.indicators.atrPct >= 0.35;
+
+  if (swingQualifies) {
+    const swingLev =
+      mode === 'SPOT'
+        ? 1
+        : Math.min(
+            Math.max(5, Math.min(8, Math.max(a15.recommendedLeverage, combinedScore >= 72 ? 8 : 6))),
+            maxLeverageCap
+          );
+    const tpPct = Math.max(0.0155, (a15.indicators.atrPct / 100) * 2.4);
+    const slPct = Math.max(0.01, Math.min(0.018, (a15.indicators.atrPct / 100) * 1.4));
+    const stopLoss = wantLong ? entryPrice * (1 - slPct) : entryPrice * (1 + slPct);
+    const baseTp = wantLong ? entryPrice * (1 + tpPct) : Math.max(0.000001, entryPrice * (1 - tpPct));
+    const h15 = resolveHarmonicDTarget({
+      side,
+      entryPrice,
+      stopLoss,
+      fallbackTp: baseTp,
+      harmonic: a15.patterns.harmonic,
+      interval: '15m',
+      mode,
+      atrPct: a15.indicators.atrPct,
+    });
+
+    return {
+      approved: true,
+      chosenMode: 'SWING',
+      chosenLabelAr: `تأرجح كمي (${swingLev}x)`,
+      chosenLabelEn: `Quant Swing (${swingLev}x)`,
+      grade: 'B+',
+      score: combinedScore,
+      side,
+      leverage: swingLev,
+      entryPrice,
+      stopLoss: Number(stopLoss.toPrecision(8)),
+      takeProfit: Number(h15.takeProfit.toPrecision(8)),
+      usedHarmonicD: h15.usedHarmonicD,
+      harmonicName: h15.harmonicName,
+      strategyName: h15.usedHarmonicD ? 'AUTO_SWING_HARMONIC_D' : 'AUTO_QUANT_SWING',
+      reasonAr: `اختيار تلقائي → تأرجح كمي (يقين ${combinedScore}% · توافق 15m/1h · رافعة ${swingLev}x)`,
+      reasonEn: `Auto-Routed → Quant Swing (${combinedScore}% conviction · 15m/1h trend · ${swingLev}x)`,
+    };
+  }
+
+  // Tier 3: QUICK SCALP (5x–7x) — Fast range/squeeze or momentum wave with quick target!
+  const scalpQualifies =
+    (!h1Opposes || hasImpulse) &&
+    combinedScore >= 53 &&
+    bestVol >= (hasImpulse ? 0.65 : 0.74);
+
+  if (scalpQualifies) {
+    const scalpLev =
+      mode === 'SPOT'
+        ? 1
+        : Math.min(Math.max(5, Math.min(7, combinedScore >= 66 ? 7 : 6)), maxLeverageCap);
+    const tpPct = 0.0062;
+    const slPct = 0.0038;
+    const stopLoss = wantLong ? entryPrice * (1 - slPct) : entryPrice * (1 + slPct);
+    const baseTp = wantLong ? entryPrice * (1 + tpPct) : Math.max(0.000001, entryPrice * (1 - tpPct));
+    const h5 = resolveHarmonicDTarget({
+      side,
+      entryPrice,
+      stopLoss,
+      fallbackTp: baseTp,
+      harmonic: a5.patterns.harmonic,
+      interval: '5m',
+      mode,
+      atrPct: a5.indicators.atrPct,
+    });
+
+    return {
+      approved: true,
+      chosenMode: 'SCALP',
+      chosenLabelAr: `قنص سريع (${scalpLev}x)`,
+      chosenLabelEn: `Quick Scalp (${scalpLev}x)`,
+      grade: 'B',
+      score: combinedScore,
+      side,
+      leverage: scalpLev,
+      entryPrice,
+      stopLoss: Number(stopLoss.toPrecision(8)),
+      takeProfit: Number(h5.takeProfit.toPrecision(8)),
+      usedHarmonicD: h5.usedHarmonicD,
+      harmonicName: h5.harmonicName,
+      strategyName: h5.usedHarmonicD ? 'AUTO_SCALP_HARMONIC_D' : 'AUTO_QUICK_SCALP',
+      reasonAr: `اختيار تلقائي → قنص سريع (يقين ${combinedScore}% · زخم لحظي · رافعة ${scalpLev}x)`,
+      reasonEn: `Auto-Routed → Quick Scalp (${combinedScore}% conviction · fast momentum · ${scalpLev}x)`,
+    };
+  }
+
+  return reject(
+    h1Opposes
+      ? 'فريم 1h معاكس بدون اختراق كافٍ'
+      : bestVol < 0.74
+        ? `حجم السيولة ضعيف (${bestVol.toFixed(2)}x)`
+        : `يقين ${combinedScore}% غير كافٍ للدخول`,
+    h1Opposes
+      ? '1h counter-trend without breakout'
+      : bestVol < 0.74
+        ? `Low volume (${bestVol.toFixed(2)}x)`
+        : `Conviction ${combinedScore}% below threshold`,
+    combinedScore,
+    side,
+    entryPrice
+  );
+}
+
 // Pre-Trade Institutional Guard: 1h/4h MTF Confluence + Breakout Impulse Override + Volume Surge + Net Profit After Fees
 export function evaluatePreTradeGate(params: {
   side: 'LONG' | 'SHORT';

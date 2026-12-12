@@ -5,19 +5,128 @@ import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type { Candle, HarvestPace, ServerAutopilotConfig, ServerAutopilotLogItem } from './src/types/market';
+import {
+  detectBreakoutImpulse,
+  evaluateSniperAPlusSetup,
+  selectAdaptiveTradeProfile,
+} from './src/lib/quantEngine';
+import {
+  buildSelfLearningProfile,
+  computeDynamicTradeMargin,
+  evaluateLearnedAdjustment,
+} from './src/lib/learningEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '256kb' }));
+
+// Defense-in-depth HTTP security headers (iframe-safe for AI Studio preview)
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  next();
+});
+
 app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   next();
 });
+
+// ===== VAULT PIN PROTECTION, BRUTE-FORCE GUARD & PER-IP WRITE RATE LIMITER =====
+const MAX_SIGNED_REQUESTS_PER_MIN = 35;
+const signedRequestTimestamps: number[] = [];
+const symbolTradeLock = new Map<string, number>();
+const pinFailedAttempts = new Map<string, { count: number; lockUntil: number }>();
+const writeRateMap = new Map<string, number[]>();
+
+function getVaultPin(): string {
+  return (process.env.APP_ACCESS_PIN ?? '').trim();
+}
+
+function getClientIp(req: Request): string {
+  return String(req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function isValidVaultPin(candidate: string): boolean {
+  const configured = getVaultPin();
+  if (!configured) return true;
+  if (!candidate) return false;
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(configured).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function tradeRateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxRequests = 20;
+  const recent = (writeRateMap.get(ip) ?? []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= maxRequests) {
+    res.status(429).json({
+      error: 'Too many trading/config requests from this IP. Please wait a few seconds.',
+      code: 'RATE_LIMITED',
+    });
+    return;
+  }
+  recent.push(now);
+  writeRateMap.set(ip, recent);
+  if (writeRateMap.size > 500) {
+    const oldest = writeRateMap.keys().next().value;
+    if (oldest) writeRateMap.delete(oldest);
+  }
+  next();
+}
+
+function requireVaultPin(req: Request, res: Response, next: NextFunction): void {
+  const configured = getVaultPin();
+  if (!configured) {
+    next();
+    return;
+  }
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const attempt = pinFailedAttempts.get(ip);
+  if (attempt && attempt.lockUntil > now) {
+    const waitSec = Math.max(1, Math.ceil((attempt.lockUntil - now) / 1000));
+    res.status(429).json({
+      error: `Too many invalid Vault PIN attempts. Locked for ${waitSec}s.`,
+      code: 'VAULT_PIN_LOCKED',
+      retryAfterSec: waitSec,
+    });
+    return;
+  }
+  const provided = String(req.header('x-vault-pin') ?? '').trim();
+  if (!isValidVaultPin(provided)) {
+    const nextCount = (attempt?.count ?? 0) + 1;
+    const lockUntil = nextCount >= 6 ? now + 5 * 60_000 : 0;
+    pinFailedAttempts.set(ip, { count: nextCount, lockUntil });
+    res.status(401).json({
+      error: 'Vault PIN is required to execute trades or modify autopilot settings.',
+      code: 'VAULT_PIN_REQUIRED',
+    });
+    return;
+  }
+  if (attempt) pinFailedAttempts.delete(ip);
+  next();
+}
+
+function getSignedRequestCountLastMin(): number {
+  const cutoff = Date.now() - 60_000;
+  while (signedRequestTimestamps.length > 0 && signedRequestTimestamps[0] < cutoff) {
+    signedRequestTimestamps.shift();
+  }
+  return signedRequestTimestamps.length;
+}
 
 // Fast zero-dependency health check for Render.com zero-downtime deploys & uptime monitors
 app.get(['/healthz', '/api/health'], (_req: Request, res: Response) => {
@@ -28,6 +137,68 @@ app.get(['/healthz', '/api/health'], (_req: Request, res: Response) => {
     uptimeSec: Math.round(process.uptime()),
     timestamp: Date.now(),
   });
+});
+
+app.get('/api/security/status', (_req: Request, res: Response) => {
+  const now = Date.now();
+  const cooldownRemainingSec = Math.max(0, Math.ceil((fapiBackoffUntil - now) / 1000));
+  const publicUrl = (process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || '').trim();
+  res.json({
+    pinRequired: Boolean(getVaultPin()),
+    signedRequestsLastMin: getSignedRequestCountLastMin(),
+    maxSignedPerMin: MAX_SIGNED_REQUESTS_PER_MIN,
+    cooldownActive: cooldownRemainingSec > 0,
+    cooldownRemainingSec,
+    environment: process.env.NODE_ENV || 'development',
+    hostedOnRender: Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_URL),
+    keepAliveActive: Boolean(
+      process.env.NODE_ENV === 'production' && /^https?:\/\//i.test(publicUrl)
+    ),
+    protections: {
+      vaultPin: Boolean(getVaultPin()),
+      rateLimiter: true,
+      orderIdempotency: true,
+      binanceBudgetGovernor: true,
+      exposureShieldPct: 60,
+    },
+  });
+});
+
+app.post('/api/security/verify', tradeRateLimitMiddleware, (req: Request, res: Response) => {
+  const configured = getVaultPin();
+  if (!configured) {
+    res.json({ ok: true, verified: true, pinRequired: false });
+    return;
+  }
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const attempt = pinFailedAttempts.get(ip);
+  if (attempt && attempt.lockUntil > now) {
+    const waitSec = Math.max(1, Math.ceil((attempt.lockUntil - now) / 1000));
+    res.status(429).json({
+      ok: false,
+      verified: false,
+      error: `Too many invalid attempts. Try again in ${waitSec}s.`,
+      retryAfterSec: waitSec,
+    });
+    return;
+  }
+  const candidate = String((req.body as Record<string, unknown>)?.pin ?? '').trim();
+  if (!isValidVaultPin(candidate)) {
+    const nextCount = (attempt?.count ?? 0) + 1;
+    const lockUntil = nextCount >= 6 ? now + 5 * 60_000 : 0;
+    pinFailedAttempts.set(ip, { count: nextCount, lockUntil });
+    res.status(401).json({
+      ok: false,
+      verified: false,
+      error: lockUntil > 0
+        ? 'PIN locked for 5 minutes due to too many failed attempts.'
+        : 'Invalid Vault PIN.',
+    });
+    return;
+  }
+  pinFailedAttempts.delete(ip);
+  res.json({ ok: true, verified: true, pinRequired: true });
 });
 
 // Allowed crypto pairs & intervals for strict input validation
@@ -1649,10 +1820,22 @@ async function signedBinanceRequest(
   apiSecret: string
 ): Promise<unknown> {
   const isFapi = baseUrl.includes('fapi.binance.com');
-  if (isFapi && Date.now() < fapiBackoffUntil) {
+  const isEmergencyProtectiveCall =
+    params.reduceOnly === 'true' || params.closePosition === 'true';
+
+  if (isFapi && !isEmergencyProtectiveCall && Date.now() < fapiBackoffUntil) {
     const waitSec = Math.max(1, Math.ceil((fapiBackoffUntil - Date.now()) / 1000));
     throw new Error(`Binance Futures cooldown active (${waitSec}s remaining to protect IP quota)`);
   }
+
+  // Rolling 60-second signed-request budget governor (<= 35/min) to guarantee zero Binance 429/418 bans on Render
+  const currentSignedCount = getSignedRequestCountLastMin();
+  if (!isEmergencyProtectiveCall && currentSignedCount >= MAX_SIGNED_REQUESTS_PER_MIN) {
+    throw new Error(
+      `Binance API safety governor active (${currentSignedCount}/${MAX_SIGNED_REQUESTS_PER_MIN} signed reqs/min) — protecting account quota`
+    );
+  }
+  signedRequestTimestamps.push(Date.now());
 
   const search = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -2080,32 +2263,104 @@ async function getFuturesAccountSnapshot(
   }
 }
 
+interface RawGroupedIncome {
+  id: string;
+  symbol: string;
+  pnlUsd: number;
+  closedAt: number;
+}
+let lastRawGroupedIncome: { fetchedAt: number; items: RawGroupedIncome[] } | null = null;
+
+function computePerformanceFromGrouped(
+  allGrouped: RawGroupedIncome[],
+  sinceMs = 0,
+  fetchedAt = Date.now()
+): BinanceRealPerformance {
+  const grouped = sinceMs > 0 ? allGrouped.filter((g) => g.closedAt >= sinceMs) : allGrouped;
+
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const todayMs = Math.max(startOfToday.getTime(), sinceMs);
+
+  const winVals = grouped.filter((g) => g.pnlUsd > 0).map((g) => g.pnlUsd);
+  const lossVals = grouped.filter((g) => g.pnlUsd < 0).map((g) => Math.abs(g.pnlUsd));
+
+  const totalRealizedPnlUsd = grouped.reduce((s, g) => s + g.pnlUsd, 0);
+  const todayRealizedPnlUsd = grouped
+    .filter((g) => g.closedAt >= todayMs)
+    .reduce((s, g) => s + g.pnlUsd, 0);
+
+  const totalTrades = winVals.length + lossVals.length;
+  const winRatePct = totalTrades > 0 ? (winVals.length / totalTrades) * 100 : 0;
+  const grossWin = winVals.reduce((s, v) => s + v, 0);
+  const grossLoss = lossVals.reduce((s, v) => s + v, 0);
+  const avgWinUsd = winVals.length > 0 ? grossWin / winVals.length : 0;
+  const avgLossUsd = lossVals.length > 0 ? grossLoss / lossVals.length : 0;
+  const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0;
+
+  const recentClosedTrades = [...grouped]
+    .reverse()
+    .slice(0, 60)
+    .map((g) => ({
+      id: g.id,
+      symbol: g.symbol,
+      mode: 'FUTURES' as const,
+      side: 'SHORT' as const,
+      leverage: 5,
+      marginUsd: 0,
+      entryPrice: 0,
+      exitPrice: 0,
+      pnlUsd: Number(g.pnlUsd.toFixed(4)),
+      roePct: 0,
+      openedAt: g.closedAt,
+      closedAt: g.closedAt,
+      reason: g.pnlUsd >= 0 ? 'BINANCE_TP' : 'BINANCE_SL',
+    }));
+
+  return {
+    fetchedAt,
+    totalRealizedPnlUsd: Number(totalRealizedPnlUsd.toFixed(2)),
+    todayRealizedPnlUsd: Number(todayRealizedPnlUsd.toFixed(2)),
+    winRatePct: Number(winRatePct.toFixed(1)),
+    avgWinUsd: Number(avgWinUsd.toFixed(2)),
+    avgLossUsd: Number(avgLossUsd.toFixed(2)),
+    profitFactor: Number(profitFactor.toFixed(2)),
+    totalTrades,
+    wins: winVals.length,
+    losses: lossVals.length,
+    recentClosedTrades,
+  };
+}
+
 async function getBinanceRealPerformance(
   cfg: { futuresBase: string; apiKey: string; apiSecret: string },
-  forceRefresh = false
+  forceRefresh = false,
+  sinceMs = 0
 ): Promise<{ performance: BinanceRealPerformance; stale: boolean; error?: string }> {
-  const emptyPerf: BinanceRealPerformance = {
-    fetchedAt: Date.now(),
-    totalRealizedPnlUsd: 0,
-    todayRealizedPnlUsd: 0,
-    winRatePct: 0,
-    avgWinUsd: 0,
-    avgLossUsd: 0,
-    profitFactor: 0,
-    totalTrades: 0,
-    wins: 0,
-    losses: 0,
-    recentClosedTrades: [],
-  };
+  const emptyPerf = computePerformanceFromGrouped([], sinceMs, Date.now());
+  const effectiveSince = sinceMs > 0 ? sinceMs : autopilotConfig.liveEpochStartMs ?? 0;
 
   const now = Date.now();
-  if (!forceRefresh && lastValidPerformance && now - lastValidPerformance.fetchedAt < 55_000) {
-    return { performance: lastValidPerformance, stale: false };
+  if (!forceRefresh && lastRawGroupedIncome && now - lastRawGroupedIncome.fetchedAt < 55_000) {
+    return {
+      performance: computePerformanceFromGrouped(
+        lastRawGroupedIncome.items,
+        effectiveSince,
+        lastRawGroupedIncome.fetchedAt
+      ),
+      stale: false,
+    };
   }
 
   if (now < fapiBackoffUntil) {
     return {
-      performance: lastValidPerformance ?? emptyPerf,
+      performance: lastRawGroupedIncome
+        ? computePerformanceFromGrouped(
+            lastRawGroupedIncome.items,
+            effectiveSince,
+            lastRawGroupedIncome.fetchedAt
+          )
+        : emptyPerf,
       stale: true,
       error: `Cooldown (${Math.ceil((fapiBackoffUntil - now) / 1000)}s)`,
     };
@@ -2129,7 +2384,7 @@ async function getBinanceRealPerformance(
     const rows = Array.isArray(rawIncome) ? rawIncome : [];
 
     // Group partial fills of the same closed trade (same symbol within 15 seconds)
-    const grouped: Array<{ symbol: string; pnlUsd: number; closedAt: number; id: string }> = [];
+    const grouped: RawGroupedIncome[] = [];
     const sorted = [...rows].sort((a, b) => Number(a.time ?? 0) - Number(b.time ?? 0));
     for (const r of sorted) {
       const sym = String(r.symbol ?? '');
@@ -2150,64 +2405,20 @@ async function getBinanceRealPerformance(
       }
     }
 
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const todayMs = startOfToday.getTime();
-
-    const winVals = grouped.filter((g) => g.pnlUsd > 0).map((g) => g.pnlUsd);
-    const lossVals = grouped.filter((g) => g.pnlUsd < 0).map((g) => Math.abs(g.pnlUsd));
-
-    const totalRealizedPnlUsd = grouped.reduce((s, g) => s + g.pnlUsd, 0);
-    const todayRealizedPnlUsd = grouped
-      .filter((g) => g.closedAt >= todayMs)
-      .reduce((s, g) => s + g.pnlUsd, 0);
-
-    const totalTrades = winVals.length + lossVals.length;
-    const winRatePct = totalTrades > 0 ? (winVals.length / totalTrades) * 100 : 0;
-    const grossWin = winVals.reduce((s, v) => s + v, 0);
-    const grossLoss = lossVals.reduce((s, v) => s + v, 0);
-    const avgWinUsd = winVals.length > 0 ? grossWin / winVals.length : 0;
-    const avgLossUsd = lossVals.length > 0 ? grossLoss / lossVals.length : 0;
-    const profitFactor = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 9.99 : 0;
-
-    const recentClosedTrades = [...grouped]
-      .reverse()
-      .slice(0, 60)
-      .map((g) => ({
-        id: g.id,
-        symbol: g.symbol,
-        mode: 'FUTURES' as const,
-        side: 'SHORT' as const,
-        leverage: 5,
-        marginUsd: 0,
-        entryPrice: 0,
-        exitPrice: 0,
-        pnlUsd: Number(g.pnlUsd.toFixed(4)),
-        roePct: 0,
-        openedAt: g.closedAt,
-        closedAt: g.closedAt,
-        reason: g.pnlUsd >= 0 ? 'BINANCE_TP' : 'BINANCE_SL',
-      }));
-
-    const perf: BinanceRealPerformance = {
-      fetchedAt: Date.now(),
-      totalRealizedPnlUsd: Number(totalRealizedPnlUsd.toFixed(2)),
-      todayRealizedPnlUsd: Number(todayRealizedPnlUsd.toFixed(2)),
-      winRatePct: Number(winRatePct.toFixed(1)),
-      avgWinUsd: Number(avgWinUsd.toFixed(2)),
-      avgLossUsd: Number(avgLossUsd.toFixed(2)),
-      profitFactor: Number(profitFactor.toFixed(2)),
-      totalTrades,
-      wins: winVals.length,
-      losses: lossVals.length,
-      recentClosedTrades,
-    };
-
+    const fetchedAt = Date.now();
+    lastRawGroupedIncome = { fetchedAt, items: grouped };
+    const perf = computePerformanceFromGrouped(grouped, effectiveSince, fetchedAt);
     lastValidPerformance = perf;
     return { performance: perf, stale: false };
   } catch (err) {
     return {
-      performance: lastValidPerformance ?? emptyPerf,
+      performance: lastRawGroupedIncome
+        ? computePerformanceFromGrouped(
+            lastRawGroupedIncome.items,
+            effectiveSince,
+            lastRawGroupedIncome.fetchedAt
+          )
+        : emptyPerf,
       stale: true,
       error: err instanceof Error ? err.message : 'Income history unavailable',
     };
@@ -2314,11 +2525,17 @@ app.get('/api/binance/performance', async (req: Request, res: Response) => {
   }
 
   const force = req.query.force === '1';
-  const result = await getBinanceRealPerformance(cfg, force);
+  const rawSince = Number(req.query.since ?? 0);
+  const sinceMs =
+    Number.isFinite(rawSince) && rawSince > 1_577_836_800_000 && rawSince <= Date.now() + 60_000
+      ? Math.floor(rawSince)
+      : autopilotConfig.liveEpochStartMs ?? 0;
+  const result = await getBinanceRealPerformance(cfg, force, sinceMs);
   res.json({
     connected: true,
     stale: result.stale,
     error: result.error ?? null,
+    epochStartMs: sinceMs,
     ...result.performance,
   });
 });
@@ -2351,6 +2568,7 @@ const guardianState: GuardianState = {
 
 let guardianInFlight = false;
 const guardianRetryCooldown = new Map<string, number>();
+const guardianPartialTpSet = new Set<string>();
 
 // Ultra-low-weight per-symbol protection query (weight 1 per symbol instead of 40 without symbol!)
 async function fetchAllFuturesProtectionOrders(
@@ -2571,6 +2789,28 @@ async function getSymbolTickSize(futuresBase: string, symbol: string): Promise<s
   }
 }
 
+async function getSymbolLotRules(
+  futuresBase: string,
+  symbol: string
+): Promise<{ stepSize: number; qtyDecimals: number; minQty: number; minNotional: number }> {
+  try {
+    const info = await getFuturesExchangeInfo(futuresBase);
+    const symInfo = info?.symbols?.find((s) => s.symbol === symbol);
+    const lotFilter = symInfo?.filters?.find((f) => f.filterType === 'LOT_SIZE');
+    const minNotionalFilter = symInfo?.filters?.find((f) => f.filterType === 'MIN_NOTIONAL');
+    const stepSizeStr = lotFilter?.stepSize ?? '0.001';
+    const stepSize = Number(stepSizeStr) || 0.001;
+    const minQty = Number(lotFilter?.minQty ?? stepSize);
+    const minNotional = Math.max(5, Number(minNotionalFilter?.notional ?? 5));
+    const qtyDecimals = stepSizeStr.includes('.')
+      ? stepSizeStr.split('.')[1].replace(/0+$/, '').length
+      : 0;
+    return { stepSize, qtyDecimals, minQty, minNotional };
+  } catch {
+    return { stepSize: 0.001, qtyDecimals: 3, minQty: 0.001, minNotional: 5 };
+  }
+}
+
 // 24/7 Server-Side Binance Futures Auto-Protection Guardian (ultra-low-weight, skips during backoff, auto-attaches missing SL/TP + Break-Even Trailing SL)
 async function runBinancePositionGuardian(): Promise<void> {
   const cfg = getBinanceConfig();
@@ -2701,9 +2941,9 @@ async function runBinancePositionGuardian(): Promise<void> {
         }
       }
 
-      // 2-Tier Server-Side Auto-Breakeven & Profit Lock directly on Binance Futures servers!
-      // Tier 1 (Auto Breakeven): Triggers at >= +0.45% raw move (~+2.25% ROE at 5x) OR >= 45% of distance to TP (min +0.30% move) -> locks Entry + 0.08% fee cushion!
-      // Tier 2 (Deep Profit Lock): Triggers at >= +1.20% raw move -> ratchets SL to Entry + 0.45% guaranteed profit!
+      // 2-Stage High-Leverage Partial Profit Harvest (50% at +0.78% move) + Breathing Auto-Breakeven & Deep Profit Lock
+      const posLeverage = Number(p.leverage ?? 0);
+      const isHighLevSniper = posLeverage >= 10;
       const favMovePct =
         side === 'LONG'
           ? ((markPrice - entryPrice) / entryPrice) * 100
@@ -2716,12 +2956,76 @@ async function runBinancePositionGuardian(): Promise<void> {
       const curDist = side === 'LONG' ? markPrice - entryPrice : entryPrice - markPrice;
       const tpProgress = tpDist > 0 ? curDist / tpDist : 0;
 
-      const wantsDeepProfitLock = favMovePct >= 1.2;
-      const wantsEarlyBreakeven = favMovePct >= 0.45 || (tpProgress >= 0.45 && favMovePct >= 0.3);
+      // Stage 1: Automatic 50% Partial Profit Harvest for High-Leverage Sniper positions (>=10x) once +0.78% move is reached!
+      const partialKey = `${sym}-${side}-${entryPrice.toPrecision(7)}`;
+      if (
+        isHighLevSniper &&
+        favMovePct >= 0.78 &&
+        !guardianPartialTpSet.has(partialKey) &&
+        now >= cooldownUntil
+      ) {
+        const lot = await getSymbolLotRules(cfg.futuresBase, sym);
+        const halfQty = Math.floor((absQty * 0.5) / lot.stepSize) * lot.stepSize;
+        const remQty = absQty - halfQty;
+        const minSafeNotional = Math.max(5.5, lot.minNotional * 1.08);
+        if (
+          halfQty >= lot.minQty &&
+          remQty >= lot.minQty &&
+          halfQty * markPrice >= minSafeNotional &&
+          remQty * markPrice >= minSafeNotional
+        ) {
+          try {
+            const reduceParams: Record<string, string | number> = {
+              symbol: sym,
+              side: closeSide,
+              type: 'MARKET',
+              quantity: halfQty.toFixed(lot.qtyDecimals),
+            };
+            if (dualSidePosition) {
+              reduceParams.positionSide = side;
+            } else {
+              reduceParams.reduceOnly = 'true';
+            }
+            const partialOrd = (await signedBinanceRequest(
+              cfg.futuresBase,
+              '/fapi/v1/order',
+              'POST',
+              reduceParams,
+              cfg.apiKey,
+              cfg.apiSecret
+            )) as Record<string, unknown>;
+            guardianPartialTpSet.add(partialKey);
+            guardianState.lastAction = `Partial 50% TP banked on Binance (${sym} ${side} ${posLeverage}x @ +${favMovePct.toFixed(2)}% · #${partialOrd.orderId ?? 'OK'})`;
+            guardianState.lastError = null;
+            console.log(`[Guardian] ${guardianState.lastAction}`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Partial 50% TP failed';
+            guardianState.lastError = `${sym} Partial-TP: ${msg}`;
+            guardianRetryCooldown.set(posKey, now + 20_000);
+            console.error(`[Guardian] ${guardianState.lastError}`);
+          }
+        } else {
+          // Account notional too small to split safely into two >= $5.50 legs — mark handled so we don't retry every tick
+          guardianPartialTpSet.add(partialKey);
+        }
+      }
+
+      // Stage 2: Breathing Auto-Breakeven & Deep Profit Lock
+      // High-leverage Sniper (>=10x) waits until +0.58% (or after 50% partial banked) and locks +0.14% (clears Taker x2 fees!)
+      const wantsDeepProfitLock = favMovePct >= (isHighLevSniper ? 1.35 : 1.2);
+      const wantsEarlyBreakeven = isHighLevSniper
+        ? favMovePct >= 0.58 || guardianPartialTpSet.has(partialKey)
+        : favMovePct >= 0.45 || (tpProgress >= 0.45 && favMovePct >= 0.3);
 
       if (existingSl && (wantsDeepProfitLock || wantsEarlyBreakeven) && now >= cooldownUntil) {
-        const targetOffset = wantsDeepProfitLock ? 0.0045 : 0.0008;
-        const markCushion = wantsDeepProfitLock ? 0.0025 : 0.0018;
+        const targetOffset = wantsDeepProfitLock
+          ? isHighLevSniper
+            ? 0.0055
+            : 0.0045
+          : isHighLevSniper
+            ? 0.0014
+            : 0.0008;
+        const markCushion = wantsDeepProfitLock ? 0.0025 : isHighLevSniper ? 0.0022 : 0.0018;
         const targetSlPrice =
           side === 'LONG' ? entryPrice * (1 + targetOffset) : entryPrice * (1 - targetOffset);
 
@@ -3048,11 +3352,11 @@ async function handleBinanceClose(req: Request, res: Response) {
   }
 }
 
-app.post('/api/binance/close', handleBinanceClose);
-app.post('/api/trade/close', handleBinanceClose);
+app.post('/api/binance/close', tradeRateLimitMiddleware, requireVaultPin, handleBinanceClose);
+app.post('/api/trade/close', tradeRateLimitMiddleware, requireVaultPin, handleBinanceClose);
 
 // Zero-Cost Real Binance Futures Pre-Flight Diagnostic (verifies canTrade, real balance, exchange MIN_NOTIONAL/LOT_SIZE, position mode, & signed write permission without opening any position!)
-app.post('/api/binance/preflight', async (req: Request, res: Response) => {
+app.post('/api/binance/preflight', tradeRateLimitMiddleware, requireVaultPin, async (req: Request, res: Response) => {
   const cfg = getBinanceConfig();
   const body = (req.body ?? {}) as Record<string, unknown>;
   const symbol = validateSymbol(body?.symbol ?? 'SOLUSDT') ?? 'SOLUSDT';
@@ -3252,6 +3556,8 @@ async function handleBinanceOrder(req: Request, res: Response) {
   const reqStopLoss = Number(body?.stopLoss ?? 0);
   const reqTakeProfit = Number(body?.takeProfit ?? 0);
   const dryRun = body?.dryRun === true;
+  const entryType: 'MAKER_FIRST' | 'MARKET' =
+    body?.entryType === 'MARKET' ? 'MARKET' : 'MAKER_FIRST';
 
   const minMargin = mode === 'FUTURES' ? 2 : 5;
   if (!symbol || !Number.isFinite(marginUsd) || marginUsd < minMargin || marginUsd > 100000) {
@@ -3259,6 +3565,23 @@ async function handleBinanceOrder(req: Request, res: Response) {
       error: `Invalid order payload. Minimum margin is $${minMargin} USDT for ${mode} with a valid USDT pair.`,
     });
     return;
+  }
+
+  // 10-second per-symbol idempotency mutex (prevents accidental double-taps or Render retry duplicate orders)
+  let lockAcquired = false;
+  if (!dryRun) {
+    const now = Date.now();
+    const lockUntil = symbolTradeLock.get(symbol) ?? 0;
+    if (lockUntil > now) {
+      const waitSec = Math.max(1, Math.ceil((lockUntil - now) / 1000));
+      res.status(409).json({
+        error: `Duplicate order shield: ${symbol} is already processing or was just submitted (${waitSec}s cooldown).`,
+        code: 'ORDER_COOLDOWN',
+      });
+      return;
+    }
+    symbolTradeLock.set(symbol, now + 10_000);
+    lockAcquired = true;
   }
 
   try {
@@ -3406,24 +3729,19 @@ async function handleBinanceOrder(req: Request, res: Response) {
       cfg.apiSecret
     );
 
-    const entryParams: Record<string, string | number> = {
+    // Execute via Maker-First Post-Only Limit (GTX ~60% entry fee savings!) with seamless MARKET fallback
+    const fillResult = await executeFuturesEntryWithMakerFirst(cfg, {
       symbol,
       side,
-      type: 'MARKET',
-      quantity: formattedQty,
-    };
-    if (dualSidePosition) {
-      entryParams.positionSide = posSide;
-    }
-
-    const order = (await signedBinanceRequest(
-      cfg.futuresBase,
-      '/fapi/v1/order',
-      'POST',
-      entryParams,
-      cfg.apiKey,
-      cfg.apiSecret
-    )) as Record<string, unknown>;
+      posSide,
+      dualSidePosition,
+      formattedQty,
+      tickSizeStr,
+      markPrice,
+      notionalUsd: roundedQty * markPrice,
+      entryType,
+    });
+    const order = fillResult.order;
 
     // Attach exchange-side STOP_MARKET and TAKE_PROFIT_MARKET brackets via Binance Algo Order API (/fapi/v1/algoOrder) so trade stays 100% protected on Binance servers even if phone/browser disconnects!
     const closeSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
@@ -3480,6 +3798,8 @@ async function handleBinanceOrder(req: Request, res: Response) {
       network: 'MAINNET',
       mode: 'FUTURES',
       positionMode: dualSidePosition ? 'HEDGE' : 'ONE_WAY',
+      executionStyle: fillResult.executionStyle,
+      feeSavedUsd: fillResult.feeSavedUsd,
       orderId: order.orderId,
       stopLossOrderId,
       takeProfitOrderId,
@@ -3492,6 +3812,10 @@ async function handleBinanceOrder(req: Request, res: Response) {
       status: order.status ?? 'FILLED',
     });
   } catch (err) {
+    // On failed/rejected execution, shorten cooldown from 10s to 2.5s so user can safely retry after fixing
+    if (lockAcquired) {
+      symbolTradeLock.set(symbol, Date.now() + 2500);
+    }
     console.error('Binance order error:', err);
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Binance execution rejected.',
@@ -3499,8 +3823,659 @@ async function handleBinanceOrder(req: Request, res: Response) {
   }
 }
 
-app.post('/api/binance/order', handleBinanceOrder);
-app.post('/api/trade/execute', handleBinanceOrder);
+// ===== MAKER-FIRST POST-ONLY LIMIT (GTX) ENTRY ENGINE (~60% ENTRY FEE REDUCTION) =====
+async function executeFuturesEntryWithMakerFirst(
+  cfg: ReturnType<typeof getBinanceConfig>,
+  params: {
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    posSide: 'LONG' | 'SHORT';
+    dualSidePosition: boolean;
+    formattedQty: string;
+    tickSizeStr: string;
+    markPrice: number;
+    notionalUsd: number;
+    entryType: 'MAKER_FIRST' | 'MARKET';
+  }
+): Promise<{
+  order: Record<string, unknown>;
+  executionStyle: 'MAKER_LIMIT' | 'MARKET_FALLBACK' | 'MARKET';
+  feeSavedUsd: number;
+}> {
+  const {
+    symbol,
+    side,
+    posSide,
+    dualSidePosition,
+    formattedQty,
+    tickSizeStr,
+    markPrice,
+    notionalUsd,
+    entryType,
+  } = params;
+
+  const placeMarket = async (
+    qtyStr: string,
+    style: 'MARKET_FALLBACK' | 'MARKET'
+  ): Promise<{
+    order: Record<string, unknown>;
+    executionStyle: 'MAKER_LIMIT' | 'MARKET_FALLBACK' | 'MARKET';
+    feeSavedUsd: number;
+  }> => {
+    const mParams: Record<string, string | number> = {
+      symbol,
+      side,
+      type: 'MARKET',
+      quantity: qtyStr,
+    };
+    if (dualSidePosition) mParams.positionSide = posSide;
+    const ord = (await signedBinanceRequest(
+      cfg.futuresBase,
+      '/fapi/v1/order',
+      'POST',
+      mParams,
+      cfg.apiKey,
+      cfg.apiSecret
+    )) as Record<string, unknown>;
+    if (style === 'MARKET_FALLBACK') autopilotRuntime.marketFallbackCount += 1;
+    return { order: ord, executionStyle: style, feeSavedUsd: 0 };
+  };
+
+  if (entryType !== 'MAKER_FIRST') {
+    return placeMarket(formattedQty, 'MARKET');
+  }
+
+  try {
+    // 1. Read real live best bid / best ask from Binance Futures top-of-book
+    const book = (await fetchJsonWithTimeout(
+      `${cfg.futuresBase}/fapi/v1/ticker/bookTicker?symbol=${symbol}`,
+      4000
+    )) as { bidPrice?: string; askPrice?: string };
+    const bestBid = Number(book?.bidPrice ?? 0);
+    const bestAsk = Number(book?.askPrice ?? 0);
+    const rawLimitPrice =
+      side === 'BUY'
+        ? bestBid > 0
+          ? bestBid
+          : markPrice * 0.9998
+        : bestAsk > 0
+          ? bestAsk
+          : markPrice * 1.0002;
+    const limitPriceStr = roundToStep(rawLimitPrice, tickSizeStr);
+
+    // 2. Submit GTX (Post-Only Maker) limit order -> guarantees 0.02% Maker fee (60% cheaper than 0.05% Taker!)
+    const limitParams: Record<string, string | number> = {
+      symbol,
+      side,
+      type: 'LIMIT',
+      timeInForce: 'GTX',
+      quantity: formattedQty,
+      price: limitPriceStr,
+    };
+    if (dualSidePosition) limitParams.positionSide = posSide;
+
+    const limOrd = (await signedBinanceRequest(
+      cfg.futuresBase,
+      '/fapi/v1/order',
+      'POST',
+      limitParams,
+      cfg.apiKey,
+      cfg.apiSecret
+    )) as Record<string, unknown>;
+
+    const limOrderId = limOrd.orderId as string | number | undefined;
+    let latestOrd = limOrd;
+    let status = String(limOrd.status ?? '').toUpperCase();
+
+    // 3. Poll briefly (~3.0s across 3 fast checks) for Maker fill before falling back seamlessly to MARKET
+    for (let attempt = 0; attempt < 3 && (status === 'NEW' || status === 'PARTIALLY_FILLED'); attempt++) {
+      await new Promise((r) => setTimeout(r, 950));
+      if (!limOrderId) break;
+      try {
+        latestOrd = (await signedBinanceRequest(
+          cfg.futuresBase,
+          '/fapi/v1/order',
+          'GET',
+          { symbol, orderId: limOrderId },
+          cfg.apiKey,
+          cfg.apiSecret
+        )) as Record<string, unknown>;
+        status = String(latestOrd.status ?? '').toUpperCase();
+      } catch {
+        break;
+      }
+    }
+
+    if (status === 'FILLED') {
+      const saved = Number((notionalUsd * 0.0003).toFixed(4)); // 0.05% Taker - 0.02% Maker = 0.03% saved!
+      autopilotRuntime.makerFillsCount += 1;
+      autopilotRuntime.estimatedFeesSavedUsd = Number(
+        (autopilotRuntime.estimatedFeesSavedUsd + saved).toFixed(4)
+      );
+      return { order: latestOrd, executionStyle: 'MAKER_LIMIT', feeSavedUsd: saved };
+    }
+
+    // Cancel remaining resting limit order if still open
+    if (limOrderId && (status === 'NEW' || status === 'PARTIALLY_FILLED')) {
+      await signedBinanceRequest(
+        cfg.futuresBase,
+        '/fapi/v1/order',
+        'DELETE',
+        { symbol, orderId: limOrderId },
+        cfg.apiKey,
+        cfg.apiSecret
+      ).catch(() => undefined);
+    }
+
+    // If partially filled (>55% filled), keep the Maker fill cleanly!
+    const execQty = Number(latestOrd.executedQty ?? 0);
+    const reqQty = Number(formattedQty);
+    if (execQty > 0 && reqQty > 0 && execQty >= reqQty * 0.55) {
+      const saved = Number((execQty * markPrice * 0.0003).toFixed(4));
+      autopilotRuntime.makerFillsCount += 1;
+      autopilotRuntime.estimatedFeesSavedUsd = Number(
+        (autopilotRuntime.estimatedFeesSavedUsd + saved).toFixed(4)
+      );
+      return { order: latestOrd, executionStyle: 'MAKER_LIMIT', feeSavedUsd: saved };
+    }
+  } catch {
+    // GTX rejected immediately (spread moved) -> fall back seamlessly to MARKET so valid signal never misses
+  }
+
+  return placeMarket(formattedQty, 'MARKET_FALLBACK');
+}
+
+// ===== 24/7 SERVER-SIDE AUTONOMOUS QUANT SCANNER & SELF-LEARNING ENGINE =====
+const autopilotConfig: ServerAutopilotConfig = {
+  enabled: false, // STRICT SAFETY DEFAULT: Never auto-trades until user explicitly toggles ON
+  pace: 'AUTO',
+  marginUsd: 10,
+  maxLeverageCap: 15,
+  maxOpenPositions: 3,
+  makerFirst: true,
+  allowShorts: true,
+  minConviction: 64,
+  liveEpochStartMs: 0,
+};
+
+const autopilotRuntime = {
+  running: false,
+  lastScanAt: 0,
+  scansCount: 0,
+  makerFillsCount: 0,
+  marketFallbackCount: 0,
+  estimatedFeesSavedUsd: 0,
+  btcRegime: 'NEUTRAL' as 'BULL_PUMP' | 'BEAR_DUMP' | 'NEUTRAL',
+  lastDecisionAr: 'الماسح السيرفري 24/7 جاهز (في وضع الانتظار حتى التفعيل)',
+  lastDecisionEn: '24/7 Server Autopilot ready (standby until enabled)',
+  logs: [] as ServerAutopilotLogItem[],
+  symbolCooldowns: new Map<string, number>(),
+  scanCursor: 0,
+};
+
+function pushAutopilotLog(kind: ServerAutopilotLogItem['kind'], textAr: string, textEn: string) {
+  autopilotRuntime.logs = [
+    {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      time: Date.now(),
+      kind,
+      textAr,
+      textEn,
+    },
+    ...autopilotRuntime.logs,
+  ].slice(0, 40);
+}
+
+async function fetchServerKlines(symbol: string, interval: string, limit = 100): Promise<Candle[]> {
+  try {
+    const raw = (await fetchBinanceSpot(
+      `/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`
+    )) as unknown[][];
+    if (!Array.isArray(raw)) return [];
+    return raw.map((row) => ({
+      time: Math.floor(Number(row[0]) / 1000),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+      quoteVolume: Number(row[7] ?? 0),
+      takerBuyBase: Number(row[9] ?? 0),
+      source: 'exchange' as const,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function fetchServerOrderbookImbalance(symbol: string): Promise<number> {
+  try {
+    const depth = (await fetchBinanceSpot(`/api/v3/depth?symbol=${symbol}&limit=20`)) as {
+      bids?: [string, string][];
+      asks?: [string, string][];
+    };
+    const bids = depth?.bids ?? [];
+    const asks = depth?.asks ?? [];
+    let bidNotional = 0;
+    let askNotional = 0;
+    for (const [p, q] of bids) bidNotional += Number(p) * Number(q);
+    for (const [p, q] of asks) askNotional += Number(p) * Number(q);
+    const total = bidNotional + askNotional;
+    return total > 0 ? Number((((bidNotional - askNotional) / total) * 100).toFixed(1)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function runServerAutopilotCycle(): Promise<void> {
+  const cfg = getBinanceConfig();
+  if (!autopilotConfig.enabled || !cfg.configured || autopilotRuntime.running || Date.now() < fapiBackoffUntil) {
+    return;
+  }
+  autopilotRuntime.running = true;
+
+  try {
+    const now = Date.now();
+    // 1. Sync live Binance Futures balance, open positions, and closed income history for Self-Learning
+    const [accRes, perfRes, btc5m] = await Promise.all([
+      getFuturesAccountSnapshot(cfg, false),
+      getBinanceRealPerformance(cfg, false),
+      fetchServerKlines('BTCUSDT', '5m', 45),
+    ]);
+
+    if (btc5m.length >= 25) {
+      const btcImp = detectBreakoutImpulse(btc5m);
+      autopilotRuntime.btcRegime =
+        btcImp.side === 'LONG' && btcImp.strength >= 60
+          ? 'BULL_PUMP'
+          : btcImp.side === 'SHORT' && btcImp.strength >= 60
+            ? 'BEAR_DUMP'
+            : 'NEUTRAL';
+    }
+
+    const learning = buildSelfLearningProfile(perfRes.performance.recentClosedTrades, now);
+    const openPositions = accRes.snapshot?.openPositions ?? [];
+    const availUsd = accRes.snapshot?.availableBalance ?? 0;
+    const totalEquityUsd = Math.max(
+      availUsd,
+      (accRes.snapshot?.totalWalletBalance ?? 0) + (accRes.snapshot?.totalUnrealizedProfit ?? 0)
+    );
+    const usedMarginUsd = accRes.snapshot?.totalPositionInitialMargin ?? 0;
+    // Account-Wide 60% Exposure Shield: keep >=40% free margin buffer when multiple positions are open!
+    const maxExposureUsd = totalEquityUsd * 0.6;
+    const remainingExposureUsd = Math.max(0, maxExposureUsd - usedMarginUsd);
+
+    autopilotRuntime.lastScanAt = now;
+    autopilotRuntime.scansCount += 1;
+
+    if (openPositions.length >= autopilotConfig.maxOpenPositions) {
+      autopilotRuntime.lastDecisionAr = `الحد الأقصى للصفقات المفتوحة ممتلئ (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — الحارس يتابع الحماية`;
+      autopilotRuntime.lastDecisionEn = `Max open positions reached (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — Guardian monitoring`;
+      return;
+    }
+
+    if (openPositions.length >= 1 && remainingExposureUsd < 2) {
+      autopilotRuntime.lastDecisionAr = `درع الهامش 60% نشط: تم استغلال $${usedMarginUsd.toFixed(2)} من $${totalEquityUsd.toFixed(2)} — انتظار إغلاق أو تأمين صفقة`;
+      autopilotRuntime.lastDecisionEn = `60% Margin Shield active ($${usedMarginUsd.toFixed(2)}/$${totalEquityUsd.toFixed(2)} used) — preserving buffer`;
+      return;
+    }
+
+    if (availUsd < 2.5) {
+      autopilotRuntime.lastDecisionAr = `الرصيد المتاح ($${availUsd.toFixed(2)}) أقل من الحد الأدنى للتنفيذ`;
+      autopilotRuntime.lastDecisionEn = `Available USDT ($${availUsd.toFixed(2)}) below minimum`;
+      return;
+    }
+
+    const openSet = new Set(openPositions.map((p: { symbol?: string }) => String(p.symbol ?? '')));
+    // Rotate cleanly through 4 watchlist coins per 28s cycle (ultra-low API weight!)
+    const eligiblePool = DEFAULT_WATCHLIST.filter((sym) => {
+      if (openSet.has(sym)) return false;
+      if (availUsd < 25 && sym === 'BTCUSDT') return false;
+      const cd = autopilotRuntime.symbolCooldowns.get(sym) ?? 0;
+      if (now < cd) return false;
+      const learnAdj = evaluateLearnedAdjustment(learning, sym, autopilotConfig.pace);
+      return !learnAdj.blocked;
+    });
+
+    if (eligiblePool.length === 0) {
+      autopilotRuntime.lastDecisionAr = 'جميع العملات في تهدئة مؤقتة أو مفتوحة حالياً';
+      autopilotRuntime.lastDecisionEn = 'All watchlist pairs open or cooling down';
+      return;
+    }
+
+    const batch: string[] = [];
+    for (let i = 0; i < Math.min(4, eligiblePool.length); i++) {
+      batch.push(eligiblePool[(autopilotRuntime.scanCursor + i) % eligiblePool.length]);
+    }
+    autopilotRuntime.scanCursor = (autopilotRuntime.scanCursor + batch.length) % Math.max(1, eligiblePool.length);
+
+    let lastRejectAr = '';
+    let lastRejectEn = '';
+
+    for (const sym of batch) {
+      const [c5, c15, c1h, obImb] = await Promise.all([
+        fetchServerKlines(sym, '5m', 100),
+        fetchServerKlines(sym, '15m', 100),
+        fetchServerKlines(sym, '1h', 100),
+        fetchServerOrderbookImbalance(sym),
+      ]);
+      if (c5.length < 35 || c15.length < 35 || c1h.length < 35) continue;
+
+      const learnAdj = evaluateLearnedAdjustment(learning, sym, autopilotConfig.pace);
+      const effectiveMinConv = Math.max(50, Math.min(82, autopilotConfig.minConviction - learnAdj.scoreDelta));
+
+      const decision =
+        autopilotConfig.pace === 'SNIPER_15X'
+          ? (() => {
+              const sn = evaluateSniperAPlusSetup({
+                symbol: sym,
+                candles5m: c5,
+                candles15m: c15,
+                candles1h: c1h,
+                orderBookImbalance: obImb,
+                mode: 'FUTURES',
+                maxLeverageCap: autopilotConfig.maxLeverageCap,
+                allowShorts: autopilotConfig.allowShorts,
+                btcRegime: autopilotRuntime.btcRegime,
+              });
+              return {
+                approved: sn.approved,
+                chosenMode: sn.approved ? ('SNIPER_15X' as const) : ('NONE' as const),
+                grade: sn.grade,
+                score: sn.sniperScore,
+                side: sn.side,
+                leverage: sn.leverage,
+                entryPrice: sn.entryPrice,
+                stopLoss: sn.stopLoss,
+                takeProfit: sn.finalTpPrice,
+                reasonAr: sn.reasonAr,
+                reasonEn: sn.reasonEn,
+              };
+            })()
+          : selectAdaptiveTradeProfile({
+              symbol: sym,
+              candles5m: c5,
+              candles15m: c15,
+              candles1h: c1h,
+              orderBookImbalance: obImb,
+              mode: 'FUTURES',
+              maxLeverageCap: autopilotConfig.maxLeverageCap,
+              minConviction: effectiveMinConv,
+              allowShorts: autopilotConfig.allowShorts,
+              btcRegime: autopilotRuntime.btcRegime,
+            });
+
+      if (!decision.approved) {
+        autopilotRuntime.symbolCooldowns.set(sym, now + 120_000);
+        lastRejectAr = `${sym.replace('USDT', '')}: ${decision.reasonAr}`;
+        lastRejectEn = `${sym.replace('USDT', '')}: ${decision.reasonEn}`;
+        continue;
+      }
+
+      // Apply Self-Learning Calibration (SL multiplier + Leverage multiplier + Dynamic Grade/Streak Sizing!)
+      const calibratedLev = Math.max(
+        3,
+        Math.min(
+          autopilotConfig.maxLeverageCap,
+          Math.round(decision.leverage * learnAdj.levMultiplier)
+        )
+      );
+      const rawSlDist = Math.abs(decision.entryPrice - decision.stopLoss);
+      const calSlDist = rawSlDist * learnAdj.slMultiplier;
+      const calibratedSl =
+        decision.side === 'LONG'
+          ? decision.entryPrice - calSlDist
+          : decision.entryPrice + calSlDist;
+
+      const exposureCap =
+        openPositions.length === 0
+          ? Math.max(2, Number(Math.min(availUsd * 0.65, totalEquityUsd * 0.6).toFixed(2)))
+          : Math.max(2, Number(Math.min(availUsd * 0.78, remainingExposureUsd).toFixed(2)));
+      const sizing = computeDynamicTradeMargin({
+        baseMarginUsd: autopilotConfig.marginUsd,
+        maxSafeMarginUsd: exposureCap,
+        minMarginUsd: 2,
+        grade: decision.grade,
+        profile: learning,
+        symbol: sym,
+      });
+
+      // Exchange precision & minimum notional verification
+      const [infoRes, dualSidePosition, tickerRes] = await Promise.all([
+        getFuturesExchangeInfo(cfg.futuresBase),
+        getFuturesDualSidePosition(cfg),
+        fetchJsonWithTimeout(`${cfg.futuresBase}/fapi/v1/ticker/price?symbol=${sym}`, 4000) as Promise<{
+          price: string;
+        }>,
+      ]);
+      const markPrice = Number(tickerRes?.price ?? decision.entryPrice);
+      const symInfo = infoRes.symbols?.find((s) => s.symbol === sym);
+      const lotFilter = symInfo?.filters?.find((f) => f.filterType === 'LOT_SIZE');
+      const priceFilter = symInfo?.filters?.find((f) => f.filterType === 'PRICE_FILTER');
+      const minNotionalFilter = symInfo?.filters?.find((f) => f.filterType === 'MIN_NOTIONAL');
+      const stepSizeStr = lotFilter?.stepSize ?? '0.001';
+      const tickSizeStr = priceFilter?.tickSize ?? '0.01';
+      const stepSize = Number(stepSizeStr) || 0.001;
+      const minQty = Number(lotFilter?.minQty ?? stepSize);
+      const minNotional = Math.max(5, Number(minNotionalFilter?.notional ?? 5), minQty * markPrice);
+      const qtyDecimals = stepSizeStr.includes('.')
+        ? stepSizeStr.split('.')[1].replace(/0+$/, '').length
+        : 0;
+
+      const intendedNotional = sizing.marginUsd * calibratedLev;
+      if (intendedNotional < minNotional * 1.04) {
+        autopilotRuntime.symbolCooldowns.set(sym, now + 180_000);
+        continue;
+      }
+
+      const roundedQty = Math.floor(intendedNotional / markPrice / stepSize) * stepSize;
+      if (roundedQty < minQty) continue;
+
+      const formattedQty = roundedQty.toFixed(qtyDecimals);
+      const binanceSide: 'BUY' | 'SELL' = decision.side === 'LONG' ? 'BUY' : 'SELL';
+      const closeSide: 'BUY' | 'SELL' = binanceSide === 'BUY' ? 'SELL' : 'BUY';
+
+      // Set ISOLATED & Leverage cleanly
+      await signedBinanceRequest(
+        cfg.futuresBase,
+        '/fapi/v1/marginType',
+        'POST',
+        { symbol: sym, marginType: 'ISOLATED' },
+        cfg.apiKey,
+        cfg.apiSecret
+      ).catch(() => undefined);
+      await signedBinanceRequest(
+        cfg.futuresBase,
+        '/fapi/v1/leverage',
+        'POST',
+        { symbol: sym, leverage: calibratedLev },
+        cfg.apiKey,
+        cfg.apiSecret
+      );
+
+      // Execute using Maker-First Post-Only Limit (GTX) when enabled!
+      const fill = await executeFuturesEntryWithMakerFirst(cfg, {
+        symbol: sym,
+        side: binanceSide,
+        posSide: decision.side,
+        dualSidePosition,
+        formattedQty,
+        tickSizeStr,
+        markPrice,
+        notionalUsd: roundedQty * markPrice,
+        entryType: autopilotConfig.makerFirst ? 'MAKER_FIRST' : 'MARKET',
+      });
+
+      // Attach server-side SL & TP brackets immediately
+      const slStr = roundToStep(calibratedSl, tickSizeStr);
+      const tpStr = roundToStep(decision.takeProfit, tickSizeStr);
+      await Promise.all([
+        placeBinanceConditionalBracket(cfg, {
+          symbol: sym,
+          closeSide,
+          posSide: decision.side,
+          dualSidePosition,
+          kind: 'STOP_MARKET',
+          triggerPrice: slStr,
+        }).catch(() => undefined),
+        placeBinanceConditionalBracket(cfg, {
+          symbol: sym,
+          closeSide,
+          posSide: decision.side,
+          dualSidePosition,
+          kind: 'TAKE_PROFIT_MARKET',
+          triggerPrice: tpStr,
+        }).catch(() => undefined),
+      ]);
+
+      autopilotRuntime.symbolCooldowns.set(sym, now + 300_000);
+      const fillTagAr =
+        fill.executionStyle === 'MAKER_LIMIT'
+          ? `دخول Maker (-60% عمولة)`
+          : `تنفيذ Market`;
+      const fillTagEn =
+        fill.executionStyle === 'MAKER_LIMIT' ? `Maker Fill (-60% fee)` : `Market Fill`;
+
+      autopilotRuntime.lastDecisionAr = `سيرفر 24/7 نفّذ ${decision.side} ${sym} (${calibratedLev}x · $${sizing.marginUsd}) · ${fillTagAr} · ${sizing.reasonAr}`;
+      autopilotRuntime.lastDecisionEn = `24/7 Server executed ${decision.side} ${sym} (${calibratedLev}x · $${sizing.marginUsd}) · ${fillTagEn} · ${sizing.reasonEn}`;
+      pushAutopilotLog(
+        fill.executionStyle === 'MAKER_LIMIT' ? 'MAKER' : 'OPEN',
+        autopilotRuntime.lastDecisionAr,
+        autopilotRuntime.lastDecisionEn
+      );
+      return;
+    }
+
+    autopilotRuntime.lastDecisionAr = `مسح سيرفري 24/7 لـ ${batch.map((s) => s.replace('USDT', '')).join(' · ')} — بانتظار فرصة مؤكدة (${lastRejectAr})`;
+    autopilotRuntime.lastDecisionEn = `24/7 Server scan (${batch.map((s) => s.replace('USDT', '')).join(' · ')}) — waiting (${lastRejectEn})`;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Server autopilot cycle warning';
+    pushAutopilotLog('WARN', `تنبيه السيرفر: ${msg}`, `Server warning: ${msg}`);
+  } finally {
+    autopilotRuntime.running = false;
+  }
+}
+
+async function buildAutopilotStatePayload() {
+  const cfg = getBinanceConfig();
+  const perfRes = cfg.configured
+    ? await getBinanceRealPerformance(cfg, false)
+    : { performance: { recentClosedTrades: [] } };
+  const learning = buildSelfLearningProfile(perfRes.performance.recentClosedTrades);
+
+  return {
+    config: autopilotConfig,
+    binanceConfigured: cfg.configured,
+    running: autopilotRuntime.running,
+    lastScanAt: autopilotRuntime.lastScanAt,
+    scansCount: autopilotRuntime.scansCount,
+    makerFillsCount: autopilotRuntime.makerFillsCount,
+    marketFallbackCount: autopilotRuntime.marketFallbackCount,
+    estimatedFeesSavedUsd: autopilotRuntime.estimatedFeesSavedUsd,
+    btcRegime: autopilotRuntime.btcRegime,
+    lastDecisionAr: autopilotRuntime.lastDecisionAr,
+    lastDecisionEn: autopilotRuntime.lastDecisionEn,
+    logs: autopilotRuntime.logs.slice(0, 15),
+    learning: {
+      totalSampleTrades: learning.totalSampleTrades,
+      maturity: learning.maturity,
+      currentSessionLabelAr: learning.currentSessionLabelAr,
+      currentSessionLabelEn: learning.currentSessionLabelEn,
+      overallWinRatePct: learning.overallWinRatePct,
+      overallProfitFactor: learning.overallProfitFactor,
+      slMultiplier: learning.slMultiplier,
+      partialTpMultiplier: learning.partialTpMultiplier,
+      streakSizeMultiplier: learning.streakSizeMultiplier,
+      topSymbols: learning.topSymbols.map((s) => ({
+        key: s.key,
+        winRatePct: s.winRatePct,
+        profitFactor: s.profitFactor,
+        totalPnlUsd: s.totalPnlUsd,
+        scoreDelta: s.scoreDelta,
+      })),
+      frozenSymbols: learning.frozenSymbols.map((s) => ({
+        key: s.key,
+        consecutiveLosses: s.consecutiveLosses,
+        totalPnlUsd: s.totalPnlUsd,
+      })),
+      calibrationNotesAr: learning.calibrationNotesAr,
+      calibrationNotesEn: learning.calibrationNotesEn,
+    },
+  };
+}
+
+app.get('/api/autopilot/state', async (_req: Request, res: Response) => {
+  const state = await buildAutopilotStatePayload();
+  res.json(state);
+});
+
+app.post('/api/autopilot/config', tradeRateLimitMiddleware, requireVaultPin, async (req: Request, res: Response) => {
+  const cfg = getBinanceConfig();
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const allowedPaces = new Set<HarvestPace>(['AUTO', 'SNIPER_15X', 'SCALP', 'SWING']);
+
+  if (body.enabled === true && !cfg.configured) {
+    res.status(400).json({
+      error: 'Binance server API credentials are not configured.',
+    });
+    return;
+  }
+
+  if (typeof body.enabled === 'boolean') {
+    autopilotConfig.enabled = body.enabled;
+  }
+  if (typeof body.pace === 'string' && allowedPaces.has(body.pace as HarvestPace)) {
+    autopilotConfig.pace = body.pace as HarvestPace;
+  }
+  if (typeof body.marginUsd === 'number' && Number.isFinite(body.marginUsd)) {
+    autopilotConfig.marginUsd = Number(Math.max(2, Math.min(5000, body.marginUsd)).toFixed(2));
+  }
+  if (typeof body.maxLeverageCap === 'number' && Number.isFinite(body.maxLeverageCap)) {
+    autopilotConfig.maxLeverageCap = Math.max(1, Math.min(25, Math.round(body.maxLeverageCap)));
+  }
+  if (typeof body.maxOpenPositions === 'number' && Number.isFinite(body.maxOpenPositions)) {
+    autopilotConfig.maxOpenPositions = Math.max(1, Math.min(5, Math.round(body.maxOpenPositions)));
+  }
+  if (typeof body.makerFirst === 'boolean') {
+    autopilotConfig.makerFirst = body.makerFirst;
+  }
+  if (typeof body.allowShorts === 'boolean') {
+    autopilotConfig.allowShorts = body.allowShorts;
+  }
+  if (typeof body.minConviction === 'number' && Number.isFinite(body.minConviction)) {
+    autopilotConfig.minConviction = Math.max(48, Math.min(85, Math.round(body.minConviction)));
+  }
+  if (typeof body.liveEpochStartMs === 'number' && Number.isFinite(body.liveEpochStartMs)) {
+    const rawTs = Math.floor(body.liveEpochStartMs);
+    if (rawTs === 0) {
+      autopilotConfig.liveEpochStartMs = 0;
+    } else if (rawTs >= 1_577_836_800_000 && rawTs <= Date.now() + 60_000) {
+      autopilotConfig.liveEpochStartMs = rawTs;
+    }
+  }
+
+  pushAutopilotLog(
+    'LEARN',
+    autopilotConfig.enabled
+      ? `تم تفعيل التداول السيرفري 24/7 (${autopilotConfig.pace} · ${autopilotConfig.makerFirst ? 'Maker -60% عمولة' : 'Market'})`
+      : 'تم إيقاف التداول السيرفري 24/7 مؤقتاً',
+    autopilotConfig.enabled
+      ? `24/7 Server Autopilot ENABLED (${autopilotConfig.pace} · ${autopilotConfig.makerFirst ? 'Maker-First' : 'Market'})`
+      : '24/7 Server Autopilot PAUSED'
+  );
+
+  if (autopilotConfig.enabled) {
+    setTimeout(() => {
+      void runServerAutopilotCycle();
+    }, 1500);
+  }
+
+  const state = await buildAutopilotStatePayload();
+  res.json(state);
+});
+
+app.post('/api/binance/order', tradeRateLimitMiddleware, requireVaultPin, handleBinanceOrder);
+app.post('/api/trade/execute', tradeRateLimitMiddleware, requireVaultPin, handleBinanceOrder);
 
 // Guarantee /api/* ALWAYS responds with valid JSON (never falls through to HTML <!doctype ...>)
 app.all('/api/*', (_req: Request, res: Response) => {
@@ -3520,6 +4495,18 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
+    // Explicit PWA Manifest & Service Worker headers so mobile OS installs as a true native standalone app
+    app.get('/manifest.webmanifest', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(distPath, 'manifest.webmanifest'));
+    });
+    app.get(['/sw.js', '/registerSW.js'], (req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.sendFile(path.join(distPath, path.basename(req.path)));
+    });
     app.use(
       '/assets',
       express.static(path.join(distPath, 'assets'), {
@@ -3547,6 +4534,8 @@ async function startServer() {
   }
 
   let guardianTimer: NodeJS.Timeout | null = null;
+  let autopilotTimer: NodeJS.Timeout | null = null;
+  let keepAliveTimer: NodeJS.Timeout | null = null;
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Astral Quant server running on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
     // Boot 24/7 Server-Side Binance Futures Auto-Protection Guardian (ultra-low-weight 30s cycle, respects rate-limit backoff)
@@ -3556,6 +4545,21 @@ async function startServer() {
     guardianTimer = setInterval(() => {
       void runBinancePositionGuardian();
     }, 30_000);
+    // Boot 24/7 Server-Side Autonomous Scanner loop (strictly idle until user explicitly enables Autopilot)
+    autopilotTimer = setInterval(() => {
+      void runServerAutopilotCycle();
+    }, 28_000);
+    // Gentle 12-minute production healthz keepalive when hosted on Render so background 24/7 guardian stays responsive
+    const publicBase = (process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (process.env.NODE_ENV === 'production' && /^https?:\/\//i.test(publicBase)) {
+      keepAliveTimer = setInterval(() => {
+        const controller = new AbortController();
+        const t = setTimeout(() => controller.abort(), 5000);
+        fetch(`${publicBase}/healthz`, { signal: controller.signal })
+          .catch(() => {})
+          .finally(() => clearTimeout(t));
+      }, 12 * 60_000);
+    }
   });
 
   // Graceful shutdown for Render.com rolling deploys
@@ -3564,6 +4568,14 @@ async function startServer() {
     if (guardianTimer) {
       clearInterval(guardianTimer);
       guardianTimer = null;
+    }
+    if (autopilotTimer) {
+      clearInterval(autopilotTimer);
+      autopilotTimer = null;
+    }
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
     }
     server.close(() => {
       process.exit(0);

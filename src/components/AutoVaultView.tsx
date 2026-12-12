@@ -38,6 +38,9 @@ interface AutoVaultViewProps {
   onUpdateConfig: (patch: Partial<VaultConfig>) => void;
   onClosePosition: (id: string, reason?: string) => void;
   onResetVault: (newCapitalUsd: number) => void;
+  liveEpochStartMs?: number;
+  onSetLiveEpoch?: (epochMs: number) => void;
+  onClearPaperHistory?: () => void;
 }
 
 const CAPITAL_PRESETS = [10, 50, 100, 500, 1000, 25000];
@@ -68,6 +71,9 @@ export function AutoVaultView({
   onUpdateConfig,
   onClosePosition,
   onResetVault,
+  liveEpochStartMs = 0,
+  onSetLiveEpoch,
+  onClearPaperHistory,
 }: AutoVaultViewProps) {
   const t = tDict(lang);
   const [customCapital, setCustomCapital] = useState<number>(Math.max(10, Math.round(balanceUsd)));
@@ -775,9 +781,60 @@ export function AutoVaultView({
 
           {/* Closed Execution Ledger */}
           <div className="border border-slate-800/80 bg-[#0B0F17]">
-            <div className="px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-slate-100">{t.closedHistory}</h3>
-              <span className="font-mono-num text-xs text-slate-400">{closedTrades.length}</span>
+            <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-100">{t.closedHistory}</h3>
+                <span
+                  className={`text-[10px] font-mono-num px-2 py-0.5 rounded border ${
+                    executionTarget === 'BINANCE'
+                      ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                      : 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300'
+                  }`}
+                >
+                  {executionTarget === 'BINANCE'
+                    ? lang === 'ar'
+                      ? 'باينانس الحقيقي فقط'
+                      : 'REAL BINANCE ONLY'
+                    : lang === 'ar'
+                      ? 'المحاكاة الافتراضية فقط'
+                      : 'PAPER SIM ONLY'}
+                </span>
+                <span className="font-mono-num text-xs text-slate-400">({closedTrades.length})</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {executionTarget === 'BINANCE' && onSetLiveEpoch ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onSetLiveEpoch(Date.now())}
+                      className="px-2.5 py-1 rounded text-[11px] bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 cursor-pointer"
+                    >
+                      {lang === 'ar' ? 'بدء قياس نظيف من الآن' : 'Clean Epoch Now'}
+                    </button>
+                    {liveEpochStartMs > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onSetLiveEpoch(0)}
+                        className="px-2 py-1 rounded text-[11px] border border-slate-700 hover:border-slate-500 text-slate-300 cursor-pointer"
+                      >
+                        {lang === 'ar' ? 'كل السجل' : 'Show All'}
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  executionTarget === 'PAPER' &&
+                  onClearPaperHistory && (
+                    <button
+                      type="button"
+                      onClick={onClearPaperHistory}
+                      className="px-2.5 py-1 rounded text-[11px] bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 cursor-pointer"
+                    >
+                      {lang === 'ar' ? 'مسح سجل المحاكاة' : 'Clear Paper Ledger'}
+                    </button>
+                  )
+                )}
+              </div>
             </div>
 
             {closedTrades.length === 0 ? (

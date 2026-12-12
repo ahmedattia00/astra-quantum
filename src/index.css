@@ -16,10 +16,12 @@
     font-family: var(--font-sans-en);
   }
 
-  body {
+  html, body {
     background-color: #020307;
     color: #E2E8F0;
     overflow-x: hidden;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
   }
 
   .font-mono-num {

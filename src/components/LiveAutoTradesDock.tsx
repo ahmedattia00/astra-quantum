@@ -3,6 +3,8 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   CheckCircle2,
+  Cpu,
+  Crosshair,
   Loader2,
   Play,
   ShieldCheck,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   BinancePreflightResult,
+  HarvestPace,
   Lang,
   TickerItem,
   TradePerformanceStats,
@@ -33,7 +36,7 @@ interface LiveAutoTradesDockProps {
   lang: Lang;
   autoEnabled: boolean;
   executionTarget: 'PAPER' | 'BINANCE';
-  harvestPace: 'SCALP' | 'SWING';
+  harvestPace: HarvestPace;
   positions: VaultPosition[];
   closedTrades: VaultClosedTrade[];
   performance: TradePerformanceStats;
@@ -54,7 +57,7 @@ interface LiveAutoTradesDockProps {
   onSelectSymbol: (sym: string) => void;
   onClosePosition: (id: string, reason?: string) => void;
   onToggleAuto: () => void;
-  onSetHarvestPace: (pace: 'SCALP' | 'SWING') => void;
+  onSetHarvestPace: (pace: HarvestPace) => void;
   onOpenObsidianMode: () => void;
 }
 
@@ -196,8 +199,42 @@ export function LiveAutoTradesDock({
             </button>
           )}
 
-          {/* Harvest Speed Switch */}
-          <div className="flex items-center bg-slate-950/35 p-0.5 rounded-lg border border-white/[0.1] text-[11px]">
+          {/* Harvest Strategy Pace Switch: Auto-Adaptive / A+ Sniper 10x–15x / Scalp / Swing */}
+          <div className="flex items-center bg-slate-950/35 p-0.5 rounded-lg border border-white/[0.1] text-[11px] overflow-x-auto max-w-full">
+            <button
+              type="button"
+              onClick={() => onSetHarvestPace('AUTO')}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                harvestPace === 'AUTO'
+                  ? 'bg-emerald-500/20 text-emerald-200 font-semibold border border-emerald-400/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title={
+                lang === 'ar'
+                  ? 'ذكي تلقائي: يختار لكل عملة تلقائياً بين قناص 15x أو تأرجح كمي أو قنص سريع حسب التحليل واليقين'
+                  : 'Auto-Adaptive: dynamically picks Sniper 15x, Quant Swing, or Quick Scalp per coin'
+              }
+            >
+              <Cpu className="w-3 h-3 text-emerald-300" />
+              <span>{lang === 'ar' ? 'ذكي تلقائي' : 'Auto'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSetHarvestPace('SNIPER_15X')}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                harvestPace === 'SNIPER_15X'
+                  ? 'bg-amber-500/20 text-amber-200 font-semibold border border-amber-400/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title={
+                lang === 'ar'
+                  ? 'قناص A+ برافعة 10x–15x: توافق ثلاثي 5m+15m+1h + دفتر أوامر حقيقي + جني 50% سريع'
+                  : 'A+ Sniper 10x–15x: 5m+15m+1h alignment + real orderbook + 50% quick partial TP'
+              }
+            >
+              <Crosshair className="w-3 h-3 text-amber-300" />
+              <span>{lang === 'ar' ? 'قناص 15x' : 'Sniper 15x'}</span>
+            </button>
             <button
               type="button"
               onClick={() => onSetHarvestPace('SCALP')}
@@ -207,7 +244,7 @@ export function LiveAutoTradesDock({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {lang === 'ar' ? 'قنص حي سريع' : 'Live Scalp'}
+              {lang === 'ar' ? 'قنص سريع' : 'Scalp'}
             </button>
             <button
               type="button"
@@ -218,7 +255,7 @@ export function LiveAutoTradesDock({
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              {lang === 'ar' ? 'تأرجح كمي' : 'Quant Swing'}
+              {lang === 'ar' ? 'تأرجح كمي' : 'Swing'}
             </button>
           </div>
 
@@ -514,6 +551,16 @@ export function LiveAutoTradesDock({
                         <span dir="ltr" className="text-slate-400">
                           Entry: <strong className="text-slate-200">${formatPrice(pos.entryPrice)}</strong>
                         </span>
+                        {pos.partialTpTaken && (
+                          <span className="text-[10px] font-semibold text-amber-300">
+                            {lang === 'ar' ? '✓ تم حجز 50% ربح' : '✓ 50% Banked'}
+                          </span>
+                        )}
+                        {!pos.partialTpTaken && pos.partialTpPrice && (
+                          <span dir="ltr" className="text-[10px] text-amber-300/80">
+                            TP1(50%) ${formatPrice(pos.partialTpPrice)}
+                          </span>
+                        )}
                         {pos.isRealExchange && (
                           <span
                             className={`text-[10px] font-medium ${

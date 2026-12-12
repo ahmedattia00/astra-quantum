@@ -1,6 +1,7 @@
 export type Lang = 'ar' | 'en';
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h' | '1d' | '1w' | '1M';
 export type MarketMode = 'SPOT' | 'FUTURES';
+export type HarvestPace = 'AUTO' | 'SNIPER_15X' | 'SCALP' | 'SWING';
 export type NavView = 'terminal' | 'inception' | 'research' | 'vault';
 
 export interface Candle {
@@ -357,6 +358,8 @@ export interface VaultPosition {
   markPrice?: number;
   unrealizedProfitUsd?: number;
   positionQty?: number;
+  partialTpTaken?: boolean;
+  partialTpPrice?: number;
 }
 
 export interface VaultClosedTrade {
@@ -459,4 +462,65 @@ export interface CatalystIntelPayload {
   items: CatalystItem[];
   sourcesActive: string[];
 }
+
+export interface ServerAutopilotConfig {
+  enabled: boolean;
+  pace: HarvestPace;
+  marginUsd: number;
+  maxLeverageCap: number;
+  maxOpenPositions: number;
+  makerFirst: boolean;
+  allowShorts: boolean;
+  minConviction: number;
+  liveEpochStartMs?: number;
+}
+
+export interface ServerAutopilotLogItem {
+  id: string;
+  time: number;
+  kind: 'OPEN' | 'SCAN' | 'MAKER' | 'LEARN' | 'WARN';
+  textAr: string;
+  textEn: string;
+}
+
+export interface ServerAutopilotState {
+  config: ServerAutopilotConfig;
+  binanceConfigured: boolean;
+  running: boolean;
+  lastScanAt: number;
+  scansCount: number;
+  makerFillsCount: number;
+  marketFallbackCount: number;
+  estimatedFeesSavedUsd: number;
+  btcRegime: 'BULL_PUMP' | 'BEAR_DUMP' | 'NEUTRAL';
+  lastDecisionAr: string;
+  lastDecisionEn: string;
+  logs: ServerAutopilotLogItem[];
+  learning: {
+    totalSampleTrades: number;
+    maturity: 'COLD_START' | 'LEARNING' | 'CALIBRATED';
+    currentSessionLabelAr: string;
+    currentSessionLabelEn: string;
+    overallWinRatePct: number;
+    overallProfitFactor: number;
+    slMultiplier: number;
+    partialTpMultiplier: number;
+    streakSizeMultiplier: number;
+    topSymbols: Array<{
+      key: string;
+      winRatePct: number;
+      profitFactor: number;
+      totalPnlUsd: number;
+      scoreDelta: number;
+    }>;
+    frozenSymbols: Array<{
+      key: string;
+      consecutiveLosses: number;
+      totalPnlUsd: number;
+    }>;
+    calibrationNotesAr: string[];
+    calibrationNotesEn: string[];
+  };
+}
+
 

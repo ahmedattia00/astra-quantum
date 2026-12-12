@@ -21,3 +21,5 @@ services:
         sync: false
       - key: APP_URL
         sync: false
+      - key: APP_ACCESS_PIN
+        sync: false
