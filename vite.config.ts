@@ -52,6 +52,13 @@ export default defineConfig(() => {
           ],
           shortcuts: [
             {
+              name: 'Obsidian Screensaver',
+              short_name: 'Screensaver',
+              description: 'Launch Always-On Cosmic Obsidian Screensaver with Wake Lock',
+              url: '/?widget=obsidian&screensaver=1',
+              icons: [{src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'}],
+            },
+            {
               name: 'Obsidian Live Widget',
               short_name: 'Obsidian',
               description: 'Launch Obsidian Live Balance & Positions Widget directly',

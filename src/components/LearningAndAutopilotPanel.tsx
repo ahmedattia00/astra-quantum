@@ -3,6 +3,7 @@ import {
   BrainCircuit,
   ChevronDown,
   CloudCog,
+  Fingerprint,
   Flame,
   Lock,
   LockOpen,
@@ -26,6 +27,7 @@ interface LearningAndAutopilotPanelProps {
   liveEpochStartMs: number;
   vaultPinRequired?: boolean;
   vaultPinUnlocked?: boolean;
+  biometricEnrolled?: boolean;
   onOpenPinModal?: () => void;
   onToggleServerAutopilot: () => void;
   onToggleMakerFirst: () => void;
@@ -52,6 +54,7 @@ export function LearningAndAutopilotPanel({
   liveEpochStartMs,
   vaultPinRequired = false,
   vaultPinUnlocked = true,
+  biometricEnrolled = false,
   onOpenPinModal,
   onToggleServerAutopilot,
   onToggleMakerFirst,
@@ -188,11 +191,17 @@ export function LearningAndAutopilotPanel({
               }`}
               title={
                 lang === 'ar'
-                  ? 'حماية أوامر التداول على السيرفر برمز PIN'
-                  : 'Server trade execution PIN shield'
+                  ? biometricEnrolled
+                    ? 'إدارة درع البصمة الحيوية للتداول'
+                    : 'حماية أوامر التداول على السيرفر بالبصمة أو رمز PIN'
+                  : biometricEnrolled
+                    ? 'Manage Biometric Trading Shield'
+                    : 'Server trade execution Biometric / PIN shield'
               }
             >
-              {vaultPinUnlocked ? (
+              {biometricEnrolled ? (
+                <Fingerprint className="w-3.5 h-3.5" />
+              ) : vaultPinUnlocked ? (
                 <LockOpen className="w-3.5 h-3.5" />
               ) : (
                 <Lock className="w-3.5 h-3.5" />
@@ -200,11 +209,19 @@ export function LearningAndAutopilotPanel({
               <span>
                 {vaultPinUnlocked
                   ? lang === 'ar'
-                    ? 'درع PIN مفتوح'
-                    : 'PIN Unlocked'
+                    ? biometricEnrolled
+                      ? 'درع البصمة مفتوح'
+                      : 'درع PIN مفتوح'
+                    : biometricEnrolled
+                      ? 'Biometric Open'
+                      : 'PIN Unlocked'
                   : lang === 'ar'
-                    ? 'فك قفل PIN'
-                    : 'Unlock PIN'}
+                    ? biometricEnrolled
+                      ? 'دخول بالبصمة'
+                      : 'فك قفل الدرع'
+                    : biometricEnrolled
+                      ? 'Unlock Biometric'
+                      : 'Unlock Shield'}
               </span>
             </button>
           )}

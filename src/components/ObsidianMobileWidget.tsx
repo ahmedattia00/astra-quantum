@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
   Cloud,
   LayoutGrid,
+  MoonStar,
   Orbit,
   Pause,
   PictureInPicture2,
@@ -11,10 +12,16 @@ import {
   Radar,
   ShieldCheck,
   Sparkles,
+  SunMedium,
   X,
 } from 'lucide-react';
 import type { Lang, TickerItem, VaultPosition } from '../types/market';
 import { formatPrice } from '../lib/i18n';
+
+interface WakeLockSentinelLike {
+  released: boolean;
+  release: () => Promise<void>;
+}
 
 interface ObsidianMobileWidgetProps {
   lang: Lang;
@@ -83,7 +90,8 @@ function sampleAtomicGlyphPoints(
   centerY: number,
   maxWidth: number,
   maxHeight: number,
-  subCluster: 2 | 4 = 4
+  subCluster: 2 | 4 = 4,
+  maxCell = 18
 ): Array<{ x: number; y: number }> {
   const clean = text.slice(0, 12);
   const chars = clean.length;
@@ -91,7 +99,7 @@ function sampleAtomicGlyphPoints(
 
   const colsPerChar = 6;
   const totalCols = chars * colsPerChar - 1;
-  const cell = Math.min(18, maxWidth / totalCols, maxHeight / 7);
+  const cell = Math.min(maxCell, maxWidth / totalCols, maxHeight / 7);
 
   const totalW = totalCols * cell;
   const totalH = 7 * cell;
@@ -162,9 +170,11 @@ function drawRoundedRectPath(
 function AtomicSculptureBeacon({
   text,
   tone,
+  size = 'widget',
 }: {
   text: string;
   tone: 'emerald' | 'rose' | 'cyan';
+  size?: 'widget' | 'screensaver';
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textRef = useRef(text);
@@ -175,7 +185,7 @@ function AtomicSculptureBeacon({
     if (textRef.current !== text || toneRef.current !== tone) {
       textRef.current = text;
       toneRef.current = tone;
-      shockRef.current = 0.88;
+      shockRef.current = 0.92;
     }
   }, [text, tone]);
 
@@ -185,10 +195,16 @@ function AtomicSculptureBeacon({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const POOL = 560;
-    let cssW = canvas.clientWidth || 340;
-    let cssH = canvas.clientHeight || 112;
-    const dots = createAtomicPool(POOL, cssW * 0.5, cssH * 0.5, Math.min(cssW * 0.44, 155));
+    const isLarge = size === 'screensaver';
+    const POOL = isLarge ? 760 : 560;
+    let cssW = canvas.clientWidth || (isLarge ? 560 : 340);
+    let cssH = canvas.clientHeight || (isLarge ? 200 : 112);
+    const dots = createAtomicPool(
+      POOL,
+      cssW * 0.5,
+      cssH * 0.5,
+      Math.min(cssW * 0.45, isLarge ? 245 : 155)
+    );
     let lastAssignedText = '';
     let lastW = 0;
 
@@ -197,9 +213,10 @@ function AtomicSculptureBeacon({
         targetText,
         cssW * 0.5,
         cssH * 0.5,
-        cssW - 28,
-        cssH - 22,
-        4
+        cssW - (isLarge ? 42 : 28),
+        cssH - (isLarge ? 32 : 22),
+        4,
+        isLarge ? 24 : 18
       );
       for (let i = 0; i < POOL; i++) {
         const d = dots[i];
@@ -219,8 +236,8 @@ function AtomicSculptureBeacon({
     const draw = () => {
       t += 1;
       const dpr = Math.min(2, window.devicePixelRatio || 1);
-      cssW = canvas.clientWidth || 340;
-      cssH = canvas.clientHeight || 112;
+      cssW = canvas.clientWidth || (isLarge ? 560 : 340);
+      cssH = canvas.clientHeight || (isLarge ? 200 : 112);
       if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
@@ -325,13 +342,17 @@ function AtomicSculptureBeacon({
 
     draw();
     return () => window.cancelAnimationFrame(rafId);
-  }, []);
+  }, [size]);
 
   return (
     <canvas
       ref={canvasRef}
       aria-label={text}
-      className="w-full h-[108px] sm:h-[124px] block select-none"
+      className={
+        size === 'screensaver'
+          ? 'w-full h-[155px] sm:h-[210px] lg:h-[240px] block select-none'
+          : 'w-full h-[108px] sm:h-[124px] block select-none'
+      }
     />
   );
 }
@@ -353,9 +374,31 @@ export function ObsidianMobileWidget({
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const pointerRef = useRef<{ x: number; y: number; active: boolean }>({
+    x: 0,
+    y: 0,
+    active: false,
+  });
+  const ripplesRef = useRef<Array<{ x: number; y: number; r: number; alpha: number }>>([]);
   const [pipActive, setPipActive] = useState(false);
   const [pipNote, setPipNote] = useState<string | null>(null);
   const [heroMode, setHeroMode] = useState<'AUTO' | 'EQUITY' | 'PNL'>('AUTO');
+  const [screensaverMode, setScreensaverMode] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('screensaver') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const [amoledDim, setAmoledDim] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [clockNow, setClockNow] = useState<Date>(() => new Date());
+  const [pixelShift, setPixelShift] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [ssCycleIndex, setSsCycleIndex] = useState(0);
+  const hideControlsTimerRef = useRef<number | null>(null);
 
   const tickerMap = useMemo(() => new Map(tickers.map((t) => [t.symbol, t])), [tickers]);
   const btcTicker = tickerMap.get('BTCUSDT');
@@ -505,6 +548,21 @@ export function ObsidianMobileWidget({
       for (const s of stars) {
         s.x = (s.x + s.vx + 1) % 1;
         s.y = (s.y + s.vy + 1) % 1;
+        let sx = s.x * W;
+        let sy = s.y * H;
+
+        // Subtle interactive gravitational attraction toward user touch/pointer
+        if (pointerRef.current.active) {
+          const dx = pointerRef.current.x - sx;
+          const dy = pointerRef.current.y - sy;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 8 && dist < 170) {
+            const pull = ((170 - dist) / 170) * 14;
+            sx += (dx / dist) * pull;
+            sy += (dy / dist) * pull;
+          }
+        }
+
         const alpha = 0.22 + 0.55 * (0.5 + 0.5 * Math.sin(tick * 0.028 + s.phase));
         ctx.fillStyle =
           s.hue === 'cyan'
@@ -515,8 +573,29 @@ export function ObsidianMobileWidget({
                 ? `rgba(165, 180, 252, ${alpha * 0.85})`
                 : `rgba(241, 245, 249, ${alpha * 0.9})`;
         ctx.beginPath();
-        ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2);
+        ctx.arc(sx, sy, s.r, 0, Math.PI * 2);
         ctx.fill();
+      }
+
+      // Interactive luminous starlight touch ripples
+      if (ripplesRef.current.length > 0) {
+        const nextRipples: Array<{ x: number; y: number; r: number; alpha: number }> = [];
+        for (const rp of ripplesRef.current) {
+          rp.r += 3.2;
+          rp.alpha *= 0.945;
+          if (rp.alpha > 0.02) {
+            ctx.beginPath();
+            ctx.strokeStyle =
+              hasPositions && !posPnl
+                ? `rgba(255, 46, 99, ${rp.alpha})`
+                : `rgba(0, 245, 184, ${rp.alpha})`;
+            ctx.lineWidth = 1.4;
+            ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+            ctx.stroke();
+            nextRipples.push(rp);
+          }
+        }
+        ripplesRef.current = nextRipples;
       }
 
       ctx.restore();
@@ -526,6 +605,128 @@ export function ObsidianMobileWidget({
     drawBackdrop();
     return () => window.cancelAnimationFrame(rafId);
   }, []);
+
+  // ===== ALWAYS-ON OBSIDIAN SCREENSAVER: WAKE LOCK + LIVE CLOCK + AMOLED PIXEL SHIFT + AUTO CYCLE =====
+  const revealScreensaverControls = useCallback(() => {
+    setControlsVisible(true);
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+    }
+    hideControlsTimerRef.current = window.setTimeout(() => {
+      setControlsVisible(false);
+    }, 3600);
+  }, []);
+
+  useEffect(() => {
+    if (!screensaverMode) {
+      setWakeLockActive(false);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => undefined);
+        wakeLockRef.current = null;
+      }
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      setControlsVisible(true);
+      setPixelShift({ x: 0, y: 0 });
+      return;
+    }
+
+    revealScreensaverControls();
+
+    const acquireWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+        };
+        if (nav.wakeLock && typeof nav.wakeLock.request === 'function') {
+          const sentinel = await nav.wakeLock.request('screen');
+          wakeLockRef.current = sentinel;
+          setWakeLockActive(true);
+        }
+      } catch {
+        setWakeLockActive(false);
+      }
+    };
+
+    void acquireWakeLock();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    // Live 1-second digital clock
+    setClockNow(new Date());
+    const clockTimer = window.setInterval(() => setClockNow(new Date()), 1000);
+
+    // Gentle AMOLED burn-in protection pixel shift every 40s (±10px smooth Lissajous drift)
+    let shiftStep = 0;
+    const shiftTimer = window.setInterval(() => {
+      shiftStep += 1;
+      setPixelShift({
+        x: Math.round(Math.sin(shiftStep * 0.9) * 10),
+        y: Math.round(Math.cos(shiftStep * 0.65) * 9),
+      });
+    }, 40_000);
+
+    // Dynamic Atomic Particle sculpture auto-cycle every 6.5s
+    const cycleTimer = window.setInterval(() => {
+      setSsCycleIndex((prev) => prev + 1);
+    }, 6500);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(clockTimer);
+      window.clearInterval(shiftTimer);
+      window.clearInterval(cycleTimer);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => undefined);
+        wakeLockRef.current = null;
+      }
+    };
+  }, [screensaverMode, revealScreensaverControls]);
+
+  const enterScreensaverMode = async () => {
+    setScreensaverMode(true);
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Fullscreen is optional (e.g., iOS Safari or standalone PWA already fullscreen)
+    }
+  };
+
+  const exitScreensaverMode = async () => {
+    setScreensaverMode(false);
+    setAmoledDim(false);
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCosmicPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointerRef.current = { x: e.clientX, y: e.clientY, active: true };
+    ripplesRef.current.push({ x: e.clientX, y: e.clientY, r: 8, alpha: 0.65 });
+    if (ripplesRef.current.length > 6) ripplesRef.current.shift();
+    if (screensaverMode) revealScreensaverControls();
+  };
+
+  const handleCosmicPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointerRef.current = { x: e.clientX, y: e.clientY, active: true };
+  };
+
+  const handleCosmicPointerLeave = () => {
+    pointerRef.current.active = false;
+  };
 
   // Latest live snapshot for the Floating PiP Atomic Particle HUD
   const snapRef = useRef({
@@ -1207,111 +1408,204 @@ export function ObsidianMobileWidget({
 
   const botIsRunning = autoEnabled || serverAutopilotEnabled;
 
+  // Dynamic Atomic Sculpture cycle payload for Always-On Cosmic Screensaver Mode
+  const screensaverCyclePayload = useMemo(() => {
+    const items: Array<{
+      text: string;
+      tone: 'emerald' | 'rose' | 'cyan';
+      label: string;
+    }> = [];
+
+    if (liveRows.length > 0) {
+      items.push({
+        text: `${isPositivePnl ? '+' : '-'}$${Math.abs(totalFloatingPnl).toFixed(2)}`,
+        tone: isPositivePnl ? 'emerald' : 'rose',
+        label:
+          lang === 'ar'
+            ? `الربح العائم المباشر · ${liveRows.length} صفقة مفتوحة`
+            : `LIVE FLOATING PNL · ${liveRows.length} OPEN`,
+      });
+    }
+
+    items.push({
+      text: `$${totalEquityUsd.toFixed(2)}`,
+      tone: 'cyan',
+      label:
+        lang === 'ar'
+          ? 'إجمالي الرصيد الحي في المحفظة'
+          : 'LIVE TOTAL VAULT EQUITY',
+    });
+
+    liveRows.slice(0, 3).forEach((row) => {
+      const up = row.pnl >= 0;
+      items.push({
+        text: `${up ? '+' : '-'}$${Math.abs(row.pnl).toFixed(2)}`,
+        tone: up ? 'emerald' : 'rose',
+        label: `${row.pos.symbol.replace('USDT', '')} ${row.pos.side} ${row.pos.leverage}x · ${up ? '+' : ''}${row.roe.toFixed(1)}%`,
+      });
+    });
+
+    return items[ssCycleIndex % items.length] ?? items[0];
+  }, [liveRows, isPositivePnl, totalFloatingPnl, totalEquityUsd, lang, ssCycleIndex]);
+
+  const formattedClock = useMemo(() => {
+    const h = String(clockNow.getHours()).padStart(2, '0');
+    const m = String(clockNow.getMinutes()).padStart(2, '0');
+    const s = String(clockNow.getSeconds()).padStart(2, '0');
+    return `${h}:${m}:${s}`;
+  }, [clockNow]);
+
+  const formattedDate = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat(lang === 'ar' ? 'ar-EG' : 'en-US', {
+        weekday: 'long',
+        month: 'short',
+        day: 'numeric',
+      }).format(clockNow);
+    } catch {
+      return '';
+    }
+  }, [clockNow, lang]);
+
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-transparent text-slate-100 overflow-hidden select-none">
-      {/* Living 60fps Cosmic Obsidian Backdrop Canvas */}
+    <div
+      onPointerDown={handleCosmicPointerDown}
+      onPointerMove={handleCosmicPointerMove}
+      onPointerLeave={handleCosmicPointerLeave}
+      className="fixed inset-0 z-40 flex flex-col bg-transparent text-slate-100 overflow-hidden select-none"
+    >
+      {/* Interactive Cosmic Orbit & Touch-Ripple Overlay Canvas (100% transparent over AmbientSpaceField) */}
       <canvas
         ref={bgCanvasRef}
         aria-hidden="true"
         className="fixed inset-0 w-full h-full pointer-events-none"
       />
 
+      {/* Optional AMOLED Night Dimmer Veil */}
+      {screensaverMode && amoledDim && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-10 bg-black/50 pointer-events-none transition-opacity duration-500"
+        />
+      )}
+
       {/* High-Definition 640x360 Offscreen Canvas + Video strictly for Atomic-Particle Floating PiP HUD */}
       <canvas ref={pipCanvasRef} width={640} height={360} className="hidden" />
       <video ref={pipVideoRef} muted playsInline className="hidden" />
 
-      {/* Minimal Top Telemetry Strip */}
-      <header className="relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="relative flex h-2.5 w-2.5 shrink-0">
-            <span
-              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-60 ${
-                isRealMode ? 'bg-emerald-400' : 'bg-cyan-400'
-              }`}
-            />
-            <span
-              className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
-                isRealMode ? 'bg-emerald-400' : 'bg-cyan-400'
-              }`}
-            />
-          </span>
-          <span className="text-xs sm:text-sm font-bold tracking-tight text-white truncate">
-            {lang === 'ar' ? 'أسترال أوبسيدن' : 'ASTRAL OBSIDIAN'}
-          </span>
-          <span className="text-slate-600 text-xs" aria-hidden="true">·</span>
-          <span
-            className={`text-[11px] font-mono-num font-medium truncate ${
-              isRealMode ? 'text-emerald-300' : 'text-cyan-300'
+      {screensaverMode ? (
+        /* ===== ALWAYS-ON OBSIDIAN COSMIC SCREENSAVER (NO COIN BUBBLES · NO CHART · PURE INTERACTIVE COSMOS + ATOMIC SCULPTURE) ===== */
+        <div className="relative z-20 flex-1 flex flex-col items-center justify-between px-4 sm:px-8 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          {/* Auto-Hiding Subtle Top Controls (fades out after 3.6s so screen looks like a pure spatial artwork) */}
+          <div
+            className={`w-full max-w-4xl flex items-center justify-between gap-3 transition-opacity duration-500 ${
+              controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
-            {isRealMode
-              ? lang === 'ar'
-                ? 'باينانس الحقيقي'
-                : 'Binance Live'
-              : lang === 'ar'
-                ? 'محاكاة حية'
-                : 'Virtual Live'}
-          </span>
-          {serverAutopilotEnabled && (
-            <>
-              <span className="text-slate-600 text-xs hidden sm:inline" aria-hidden="true">·</span>
-              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-mono-num text-cyan-300">
-                <Cloud className="w-3 h-3" />
-                24/7
+            <div className="flex items-center gap-2 text-[11px] font-mono-num text-slate-300">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  wakeLockActive ? 'bg-emerald-400 animate-pulse' : 'bg-cyan-400'
+                }`}
+              />
+              <span>
+                {wakeLockActive
+                  ? lang === 'ar'
+                    ? 'شاشة توقف حية · الشاشة مفعّلة دائماً'
+                    : 'Always-On Active · Wake Lock Engaged'
+                  : lang === 'ar'
+                    ? 'وضع شاشة التوقف الكوني'
+                    : 'Obsidian Screensaver Mode'}
               </span>
-            </>
-          )}
-        </div>
+            </div>
 
-        {btcTicker && (
-          <div
-            dir="ltr"
-            className="text-[11px] sm:text-xs font-mono-num shrink-0 flex items-center gap-1.5"
-          >
-            <span className="text-slate-400">BTC</span>
-            <span className="text-white font-semibold">${formatPrice(btcTicker.price)}</span>
-            <span className={btcTicker.change24h >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-              {btcTicker.change24h >= 0 ? '+' : ''}
-              {btcTicker.change24h.toFixed(1)}%
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAmoledDim((d) => !d);
+                  revealScreensaverControls();
+                }}
+                className={`min-h-[40px] px-3 rounded-2xl border text-xs font-medium flex items-center gap-1.5 backdrop-blur-md transition-colors cursor-pointer ${
+                  amoledDim
+                    ? 'bg-amber-400/20 border-amber-300/40 text-amber-200'
+                    : 'bg-white/[0.06] border-white/15 text-slate-200 hover:bg-white/[0.12]'
+                }`}
+              >
+                <SunMedium className="w-3.5 h-3.5" />
+                <span>
+                  {amoledDim
+                    ? lang === 'ar'
+                      ? 'سطوع عادي'
+                      : 'Bright'
+                    : lang === 'ar'
+                      ? 'خفت ليلي AMOLED'
+                      : 'AMOLED Dim'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void exitScreensaverMode();
+                }}
+                className="min-h-[40px] px-3.5 rounded-2xl border border-cyan-400/35 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-100 text-xs font-semibold flex items-center gap-1.5 backdrop-blur-md transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>{lang === 'ar' ? 'خروج' : 'Exit'}</span>
+              </button>
+            </div>
           </div>
-        )}
-      </header>
 
-      {/* Scrollable Living Cosmic Body */}
-      <main className="relative z-10 flex-1 overflow-y-auto px-4 sm:px-6 pb-28">
-        <div className="w-full max-w-5xl mx-auto min-h-full flex flex-col lg:grid lg:grid-cols-12 lg:items-center gap-6 lg:gap-8 py-3 sm:py-6">
-          {/* LEFT / TOP: True Spring-Physics Atomic Particle Sculpture + Unboxed Telemetry */}
-          <section className="lg:col-span-5 flex flex-col items-center text-center space-y-3">
+          {/* Centerpiece Pixel-Shifted Living Clock + Giant Atomic Particle Sculpture */}
+          <div
+            className="w-full max-w-3xl flex flex-col items-center text-center space-y-3 sm:space-y-4 transition-transform duration-[4000ms] ease-in-out"
+            style={{ transform: `translate3d(${pixelShift.x}px, ${pixelShift.y}px, 0)` }}
+          >
+            {/* Luminous Minimalist Digital Clock & Date */}
+            <div className="space-y-0.5">
+              <div
+                dir="ltr"
+                className="text-3xl sm:text-5xl font-light font-mono-num tracking-[0.14em] text-white/90 drop-shadow-[0_0_24px_rgba(56,189,248,0.35)]"
+              >
+                {formattedClock}
+              </div>
+              <div className="text-xs sm:text-sm text-slate-400 tracking-wide">
+                {formattedDate}
+              </div>
+            </div>
+
+            {/* Giant Dynamic Atomic Particle Sculpture ("تجميع الذرات") — tap to cycle immediately */}
             <button
               type="button"
-              onClick={() =>
-                setHeroMode((prev) =>
-                  prev === 'AUTO' ? 'EQUITY' : prev === 'EQUITY' ? 'PNL' : 'AUTO'
-                )
-              }
-              className="w-full max-w-[380px] cursor-pointer focus:outline-none"
-              title={
-                lang === 'ar'
-                  ? 'اضغط لإعادة تجميع الذرات بين الربح العائم وإجمالي الرصيد'
-                  : 'Tap to morph atomic particles between Floating PnL and Total Equity'
-              }
+              onClick={(e) => {
+                e.stopPropagation();
+                setSsCycleIndex((prev) => prev + 1);
+                ripplesRef.current.push({
+                  x: window.innerWidth * 0.5,
+                  y: window.innerHeight * 0.5,
+                  r: 18,
+                  alpha: 0.7,
+                });
+              }}
+              className="w-full max-w-[640px] cursor-pointer focus:outline-none"
+              aria-label={screensaverCyclePayload.text}
             >
-              <AtomicSculptureBeacon text={heroMatrixText} tone={heroTone} />
+              <AtomicSculptureBeacon
+                text={screensaverCyclePayload.text}
+                tone={screensaverCyclePayload.tone}
+                size="screensaver"
+              />
             </button>
 
+            {/* Unboxed Theatrical Caption & Live Account Telemetry */}
             <div className="space-y-1.5">
-              <div className="text-xs sm:text-sm font-medium text-slate-200 tracking-tight">
-                {showingPnlHero
-                  ? lang === 'ar'
-                    ? `الربح العائم المباشر · ${liveRows.length} صفقة مفتوحة`
-                    : `Live Floating PnL · ${liveRows.length} Open`
-                  : lang === 'ar'
-                    ? 'إجمالي الرصيد الحي في المحفظة'
-                    : 'Live Total Vault Equity'}
+              <div className="text-xs sm:text-sm font-semibold text-slate-100 tracking-wide">
+                {screensaverCyclePayload.label}
               </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs font-mono-num text-slate-400">
+              <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs sm:text-sm font-mono-num text-slate-400">
                 <span>
                   {lang === 'ar' ? 'الرصيد' : 'Equity'}{' '}
                   <span dir="ltr" className="text-white font-semibold">
@@ -1325,305 +1619,523 @@ export function ObsidianMobileWidget({
                     ${availableUsd.toFixed(2)}
                   </span>
                 </span>
-                <span className="text-slate-600" aria-hidden="true">·</span>
-                <span>
-                  {lang === 'ar' ? 'العائم' : 'PnL'}{' '}
-                  <span
-                    dir="ltr"
-                    className={`font-semibold ${
-                      isPositivePnl ? 'text-emerald-300' : 'text-rose-300'
-                    }`}
-                  >
-                    {isPositivePnl ? '+' : '-'}${Math.abs(totalFloatingPnl).toFixed(2)}
-                  </span>
-                </span>
+                {btcTicker && (
+                  <>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span dir="ltr">
+                      BTC{' '}
+                      <span className="text-white font-semibold">
+                        ${formatPrice(btcTicker.price)}
+                      </span>{' '}
+                      <span
+                        className={
+                          btcTicker.change24h >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                        }
+                      >
+                        {btcTicker.change24h >= 0 ? '+' : ''}
+                        {btcTicker.change24h.toFixed(1)}%
+                      </span>
+                    </span>
+                  </>
+                )}
               </div>
             </div>
+          </div>
 
-            {pipNote && (
-              <p className="max-w-sm text-[11px] text-amber-200/90 leading-relaxed bg-amber-500/10 border border-amber-400/25 rounded-2xl px-3.5 py-2.5">
-                {pipNote}
-              </p>
-            )}
-          </section>
-
-          {/* RIGHT / BOTTOM: Orbital Active Positions Deck */}
-          <section className="lg:col-span-7 w-full max-w-xl lg:max-w-none mx-auto space-y-3">
+          {/* Whisper-Thin Floating Open Trades Ticker Strip (Zero Clutter) */}
+          <div
+            className="w-full max-w-3xl transition-transform duration-[4000ms] ease-in-out"
+            style={{ transform: `translate3d(${-pixelShift.x * 0.6}px, ${-pixelShift.y * 0.6}px, 0)` }}
+          >
             {liveRows.length === 0 ? (
-              <div className="relative overflow-hidden rounded-3xl bg-[#050B1A]/55 backdrop-blur-md border border-cyan-300/15 px-6 py-8 text-center space-y-3 shadow-[0_24px_60px_-28px_rgba(34,211,238,0.28)]">
-                <div className="obsidian-live-beam absolute inset-x-0 top-0 h-[1.5px]" />
-                <div className="relative mx-auto w-14 h-14 flex items-center justify-center">
-                  <span className="absolute inset-0 rounded-full border border-cyan-400/25 animate-ping" />
-                  <span className="relative w-12 h-12 rounded-full bg-cyan-500/12 border border-cyan-400/30 flex items-center justify-center">
-                    <Radar className="w-5 h-5 text-cyan-300" />
-                  </span>
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-sm font-semibold text-white">
-                    {botIsRunning
-                      ? lang === 'ar'
-                        ? 'الرادار الكوني يمسح السوق الآن'
-                        : 'Cosmic Radar Actively Hunting Setups'
-                      : lang === 'ar'
-                        ? 'لا توجد صفقات مفتوحة حالياً'
-                        : 'No Open Positions Right Now'}
-                  </h2>
-                  <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
-                    {botIsRunning
-                      ? lang === 'ar'
-                        ? 'المحرك يراقب اختراقات السيولة وهدف D بدقة عالية وسيقتنص الفرصة المثالية تلقائياً.'
-                        : 'Monitoring breakout liquidity & Harmonic D targets for high-conviction entries.'
-                      : lang === 'ar'
-                        ? 'فعّل البوت من الشريط السفلي أو افتح المجرة التفاعلية لمراقبة السوق لحظة بلحظة.'
-                        : 'Enable the bot below or jump into the 360° Cosmos Observatory.'}
-                  </p>
-                </div>
+              <div className="text-center text-xs font-mono-num text-slate-500">
+                {botIsRunning
+                  ? lang === 'ar'
+                    ? 'الرادار السحابي يراقب السوق بصمت بحثاً عن الفرصة المثالية...'
+                    : 'CLOUD RADAR SILENTLY SCANNING FOR HIGH-CONVICTION SETUPS...'
+                  : lang === 'ar'
+                    ? 'المس الشاشة في أي مكان للتفاعل مع المجال الكوني أو إظهار التحكم'
+                    : 'Touch anywhere to interact with the cosmic field or reveal controls'}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
-                {liveRows.map(({ pos, livePrice, pnl, roe, progress, beSecured, tk }) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {liveRows.slice(0, 3).map(({ pos, pnl, roe, progress, beSecured }) => {
                   const up = pnl >= 0;
                   const isLong = pos.side === 'LONG';
-
-                  const ringSize = 48;
-                  const stroke = 2.75;
-                  const radius = (ringSize - stroke * 2) / 2;
-                  const circumference = 2 * Math.PI * radius;
                   const clampedProgress = Math.max(4, Math.min(100, progress));
-                  const dashOffset =
-                    circumference - (clampedProgress / 100) * circumference;
-
                   return (
-                    <article
+                    <div
                       key={pos.id}
-                      className={`relative overflow-hidden rounded-3xl bg-[#050B1A]/62 backdrop-blur-md border px-4 py-3.5 space-y-3 transition-colors ${
-                        up
-                          ? 'border-emerald-400/25 shadow-[0_18px_45px_-26px_rgba(16,185,129,0.45)]'
-                          : 'border-rose-400/22 shadow-[0_18px_45px_-26px_rgba(244,63,94,0.35)]'
+                      className={`rounded-2xl bg-[#040916]/52 backdrop-blur-md border px-3.5 py-2.5 space-y-2 ${
+                        up ? 'border-emerald-400/22' : 'border-rose-400/20'
                       }`}
                     >
-                      {up && (
-                        <div className="obsidian-live-beam absolute inset-x-0 top-0 h-[1.5px]" />
-                      )}
-
-                      <div className="flex items-center justify-between gap-2.5">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
-                            <svg
-                              width={ringSize}
-                              height={ringSize}
-                              viewBox={`0 0 ${ringSize} ${ringSize}`}
-                              className="-rotate-90"
-                              aria-hidden="true"
-                            >
-                              <circle
-                                cx={ringSize / 2}
-                                cy={ringSize / 2}
-                                r={radius}
-                                fill="none"
-                                stroke="rgba(148, 163, 184, 0.16)"
-                                strokeWidth={stroke}
-                              />
-                              <circle
-                                cx={ringSize / 2}
-                                cy={ringSize / 2}
-                                r={radius}
-                                fill="none"
-                                stroke={up ? '#00F5B8' : '#FF2E63'}
-                                strokeWidth={stroke}
-                                strokeLinecap="round"
-                                strokeDasharray={circumference}
-                                strokeDashoffset={dashOffset}
-                                className="transition-all duration-500"
-                              />
-                            </svg>
-                            {tk?.logoUrl ? (
-                              <img
-                                src={tk.logoUrl}
-                                alt={pos.symbol}
-                                className="absolute w-7 h-7 rounded-full bg-white/10 object-cover"
-                              />
-                            ) : (
-                              <Sparkles className="absolute w-4 h-4 text-cyan-300" />
-                            )}
-                          </div>
-
-                          <div className="min-w-0 font-mono-num">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-sm font-bold text-white tracking-tight truncate">
-                                {pos.symbol.replace('USDT', '')}
-                              </span>
-                              <span
-                                className={`inline-flex items-center text-[11px] font-semibold ${
-                                  isLong ? 'text-emerald-300' : 'text-rose-300'
-                                }`}
-                              >
-                                {isLong ? (
-                                  <ArrowUpRight className="w-3.5 h-3.5" />
-                                ) : (
-                                  <ArrowDownRight className="w-3.5 h-3.5" />
-                                )}
-                                {pos.leverage}x
-                              </span>
-                            </div>
-                            <div
-                              dir="ltr"
-                              className="text-[11px] text-slate-400 truncate text-start"
-                            >
-                              ${formatPrice(pos.entryPrice)} →{' '}
-                              <span className="text-slate-200">
-                                ${formatPrice(livePrice)}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <div dir="ltr" className="text-end font-mono-num">
-                            <div
-                              className={`text-sm font-bold ${
-                                up ? 'text-emerald-300' : 'text-rose-300'
-                              }`}
-                            >
-                              {up ? '+' : '-'}${Math.abs(pnl).toFixed(2)}
-                            </div>
-                            <div
-                              className={`text-[11px] font-medium ${
-                                up ? 'text-emerald-300/80' : 'text-rose-300/80'
-                              }`}
-                            >
-                              {up ? '+' : ''}
-                              {roe.toFixed(1)}%
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onClosePosition(pos.id, up ? 'MANUAL_TP' : 'MANUAL_CLOSE')
-                            }
-                            className="min-w-[44px] min-h-[44px] rounded-2xl bg-white/[0.06] hover:bg-emerald-400 hover:text-slate-950 active:scale-95 text-slate-200 border border-white/10 flex items-center justify-center transition-all cursor-pointer"
-                            aria-label={
-                              lang === 'ar'
-                                ? `إغلاق صفقة ${pos.symbol}`
-                                : `Close ${pos.symbol} position`
-                            }
+                      <div className="flex items-center justify-between gap-2 font-mono-num text-xs">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-bold text-white">
+                            {pos.symbol.replace('USDT', '')}
+                          </span>
+                          <span
+                            className={`text-[11px] font-semibold ${
+                              isLong ? 'text-emerald-300' : 'text-rose-300'
+                            }`}
                           >
-                            <X className="w-4 h-4" />
-                          </button>
+                            {pos.side} {pos.leverage}x
+                          </span>
+                          {beSecured && (
+                            <ShieldCheck className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                          )}
                         </div>
-                      </div>
-
-                      <div className="space-y-1.5">
                         <div
                           dir="ltr"
-                          className="flex items-center justify-between text-[11px] font-mono-num"
+                          className={`font-bold shrink-0 ${
+                            up ? 'text-emerald-300' : 'text-rose-300'
+                          }`}
                         >
-                          <span
-                            className={
-                              beSecured
-                                ? 'text-cyan-300 flex items-center gap-1 font-medium'
-                                : 'text-rose-300/85'
-                            }
-                          >
-                            {beSecured && <ShieldCheck className="w-3.5 h-3.5" />}
-                            {beSecured ? 'BE SL' : 'SL'} ${formatPrice(pos.stopLoss)}
+                          {up ? '+' : '-'}${Math.abs(pnl).toFixed(2)}{' '}
+                          <span className="text-[10px] opacity-80">
+                            ({up ? '+' : ''}
+                            {roe.toFixed(1)}%)
                           </span>
-                          <span className="text-emerald-300/90">
-                            TP ${formatPrice(pos.takeProfit)}
-                          </span>
-                        </div>
-                        <div className="h-1 w-full bg-white/10 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${
-                              up
-                                ? 'bg-gradient-to-r from-cyan-400 to-emerald-400'
-                                : 'bg-gradient-to-r from-rose-500 to-amber-400'
-                            }`}
-                            style={{ width: `${clampedProgress}%` }}
-                          />
                         </div>
                       </div>
-                    </article>
+                      <div className="h-[3px] w-full bg-white/10 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-500 ${
+                            up
+                              ? 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+                              : 'bg-gradient-to-r from-rose-500 to-amber-400'
+                          }`}
+                          style={{ width: `${clampedProgress}%` }}
+                        />
+                      </div>
+                    </div>
                   );
                 })}
               </div>
             )}
-          </section>
+          </div>
         </div>
-      </main>
+      ) : (
+        /* ===== STANDARD OBSIDIAN LIVE WIDGET VIEW ===== */
+        <>
+          {/* Minimal Top Telemetry Strip */}
+          <header className="relative z-10 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span
+                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-60 ${
+                    isRealMode ? 'bg-emerald-400' : 'bg-cyan-400'
+                  }`}
+                />
+                <span
+                  className={`relative inline-flex rounded-full h-2.5 w-2.5 ${
+                    isRealMode ? 'bg-emerald-400' : 'bg-cyan-400'
+                  }`}
+                />
+              </span>
+              <span className="text-xs sm:text-sm font-bold tracking-tight text-white truncate">
+                {lang === 'ar' ? 'أسترال أوبسيدن' : 'ASTRAL OBSIDIAN'}
+              </span>
+              <span className="text-slate-600 text-xs" aria-hidden="true">·</span>
+              <span
+                className={`text-[11px] font-mono-num font-medium truncate ${
+                  isRealMode ? 'text-emerald-300' : 'text-cyan-300'
+                }`}
+              >
+                {isRealMode
+                  ? lang === 'ar'
+                    ? 'باينانس الحقيقي'
+                    : 'Binance Live'
+                  : lang === 'ar'
+                    ? 'محاكاة حية'
+                    : 'Virtual Live'}
+              </span>
+              {serverAutopilotEnabled && (
+                <>
+                  <span className="text-slate-600 text-xs hidden sm:inline" aria-hidden="true">·</span>
+                  <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-mono-num text-cyan-300">
+                    <Cloud className="w-3 h-3" />
+                    24/7
+                  </span>
+                </>
+              )}
+            </div>
 
-      {/* Ergonomic Bottom Thumb-Zone Frosted Obsidian Dock */}
-      <nav
-        aria-label={lang === 'ar' ? 'تحكم ويدجت أوبسيدن' : 'Obsidian Widget Controls'}
-        className="fixed inset-x-0 bottom-0 z-20 px-4 pb-[max(0.9rem,env(safe-area-inset-bottom))] pt-2 pointer-events-none"
-      >
-        <div className="w-full max-w-md mx-auto pointer-events-auto rounded-3xl bg-[#050B18]/85 backdrop-blur-xl border border-cyan-300/20 shadow-[0_16px_45px_-12px_rgba(0,0,0,0.85),0_0_24px_-12px_rgba(56,189,248,0.35)] p-1.5 grid grid-cols-4 gap-1.5">
-          <button
-            type="button"
-            onClick={handleToggleFloatingPiP}
-            className={`min-h-[48px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-all active:scale-95 cursor-pointer ${
-              pipActive
-                ? 'bg-cyan-400/25 text-cyan-100 border border-cyan-300/45'
-                : 'text-slate-200 hover:bg-white/[0.06] border border-transparent'
-            }`}
-          >
-            <PictureInPicture2 className="w-4 h-4 text-cyan-300" />
-            <span className="truncate">
-              {pipActive
-                ? lang === 'ar'
-                  ? 'إغلاق العائم'
-                  : 'Close PiP'
-                : lang === 'ar'
-                  ? 'عائم PiP'
-                  : 'PiP HUD'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleAuto}
-            className={`min-h-[48px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-all active:scale-95 cursor-pointer ${
-              botIsRunning
-                ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
-                : 'text-slate-200 hover:bg-white/[0.06] border border-transparent'
-            }`}
-          >
-            {botIsRunning ? (
-              <Pause className="w-4 h-4 text-emerald-300" />
-            ) : (
-              <Play className="w-4 h-4 text-cyan-300" />
+            {btcTicker && (
+              <div
+                dir="ltr"
+                className="text-[11px] sm:text-xs font-mono-num shrink-0 flex items-center gap-1.5"
+              >
+                <span className="text-slate-400">BTC</span>
+                <span className="text-white font-semibold">${formatPrice(btcTicker.price)}</span>
+                <span className={btcTicker.change24h >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                  {btcTicker.change24h >= 0 ? '+' : ''}
+                  {btcTicker.change24h.toFixed(1)}%
+                </span>
+              </div>
             )}
-            <span className="truncate">
-              {botIsRunning
-                ? lang === 'ar'
-                  ? 'نشط'
-                  : 'Active'
-                : lang === 'ar'
-                  ? 'تشغيل'
-                  : 'Start'}
-            </span>
-          </button>
+          </header>
 
-          <button
-            type="button"
-            onClick={onOpenFullObsidian}
-            className="min-h-[48px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/15 border border-transparent hover:border-cyan-400/30 transition-all active:scale-95 cursor-pointer"
-          >
-            <Orbit className="w-4 h-4 text-cyan-300" />
-            <span className="truncate">{lang === 'ar' ? 'المجرة' : 'Cosmos'}</span>
-          </button>
+          {/* Scrollable Living Cosmic Body */}
+          <main className="relative z-10 flex-1 overflow-y-auto px-4 sm:px-6 pb-28">
+            <div className="w-full max-w-5xl mx-auto min-h-full flex flex-col lg:grid lg:grid-cols-12 lg:items-center gap-6 lg:gap-8 py-3 sm:py-6">
+              {/* LEFT / TOP: True Spring-Physics Atomic Particle Sculpture + Unboxed Telemetry */}
+              <section className="lg:col-span-5 flex flex-col items-center text-center space-y-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setHeroMode((prev) =>
+                      prev === 'AUTO' ? 'EQUITY' : prev === 'EQUITY' ? 'PNL' : 'AUTO'
+                    )
+                  }
+                  className="w-full max-w-[380px] cursor-pointer focus:outline-none"
+                  title={
+                    lang === 'ar'
+                      ? 'اضغط لإعادة تجميع الذرات بين الربح العائم وإجمالي الرصيد'
+                      : 'Tap to morph atomic particles between Floating PnL and Total Equity'
+                  }
+                >
+                  <AtomicSculptureBeacon text={heroMatrixText} tone={heroTone} />
+                </button>
 
-          <button
-            type="button"
-            onClick={onExitToTerminal}
-            className="min-h-[48px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.06] border border-transparent transition-all active:scale-95 cursor-pointer"
+                <div className="space-y-1.5">
+                  <div className="text-xs sm:text-sm font-medium text-slate-200 tracking-tight">
+                    {showingPnlHero
+                      ? lang === 'ar'
+                        ? `الربح العائم المباشر · ${liveRows.length} صفقة مفتوحة`
+                        : `Live Floating PnL · ${liveRows.length} Open`
+                      : lang === 'ar'
+                        ? 'إجمالي الرصيد الحي في المحفظة'
+                        : 'Live Total Vault Equity'}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-xs font-mono-num text-slate-400">
+                    <span>
+                      {lang === 'ar' ? 'الرصيد' : 'Equity'}{' '}
+                      <span dir="ltr" className="text-white font-semibold">
+                        ${totalEquityUsd.toFixed(2)}
+                      </span>
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>
+                      {lang === 'ar' ? 'المتاح' : 'Free'}{' '}
+                      <span dir="ltr" className="text-cyan-200 font-semibold">
+                        ${availableUsd.toFixed(2)}
+                      </span>
+                    </span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span>
+                      {lang === 'ar' ? 'العائم' : 'PnL'}{' '}
+                      <span
+                        dir="ltr"
+                        className={`font-semibold ${
+                          isPositivePnl ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        {isPositivePnl ? '+' : '-'}${Math.abs(totalFloatingPnl).toFixed(2)}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
+                {pipNote && (
+                  <p className="max-w-sm text-[11px] text-amber-200/90 leading-relaxed bg-amber-500/10 border border-amber-400/25 rounded-2xl px-3.5 py-2.5">
+                    {pipNote}
+                  </p>
+                )}
+              </section>
+
+              {/* RIGHT / BOTTOM: Orbital Active Positions Deck */}
+              <section className="lg:col-span-7 w-full max-w-xl lg:max-w-none mx-auto space-y-3">
+                {liveRows.length === 0 ? (
+                  <div className="relative overflow-hidden rounded-3xl bg-[#050B1A]/55 backdrop-blur-md border border-cyan-300/15 px-6 py-8 text-center space-y-3 shadow-[0_24px_60px_-28px_rgba(34,211,238,0.28)]">
+                    <div className="obsidian-live-beam absolute inset-x-0 top-0 h-[1.5px]" />
+                    <div className="relative mx-auto w-14 h-14 flex items-center justify-center">
+                      <span className="absolute inset-0 rounded-full border border-cyan-400/25 animate-ping" />
+                      <span className="relative w-12 h-12 rounded-full bg-cyan-500/12 border border-cyan-400/30 flex items-center justify-center">
+                        <Radar className="w-5 h-5 text-cyan-300" />
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      <h2 className="text-sm font-semibold text-white">
+                        {botIsRunning
+                          ? lang === 'ar'
+                            ? 'الرادار الكوني يمسح السوق الآن'
+                            : 'Cosmic Radar Actively Hunting Setups'
+                          : lang === 'ar'
+                            ? 'لا توجد صفقات مفتوحة حالياً'
+                            : 'No Open Positions Right Now'}
+                      </h2>
+                      <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
+                        {botIsRunning
+                          ? lang === 'ar'
+                            ? 'المحرك يراقب اختراقات السيولة وهدف D بدقة عالية وسيقتنص الفرصة المثالية تلقائياً.'
+                            : 'Monitoring breakout liquidity & Harmonic D targets for high-conviction entries.'
+                          : lang === 'ar'
+                            ? 'فعّل البوت من الشريط السفلي أو ادخل وضع شاشة التوقف الكونية الحية.'
+                            : 'Enable the bot below or launch Always-On Cosmic Screensaver.'}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
+                    {liveRows.map(({ pos, livePrice, pnl, roe, progress, beSecured, tk }) => {
+                      const up = pnl >= 0;
+                      const isLong = pos.side === 'LONG';
+
+                      const ringSize = 48;
+                      const stroke = 2.75;
+                      const radius = (ringSize - stroke * 2) / 2;
+                      const circumference = 2 * Math.PI * radius;
+                      const clampedProgress = Math.max(4, Math.min(100, progress));
+                      const dashOffset =
+                        circumference - (clampedProgress / 100) * circumference;
+
+                      return (
+                        <article
+                          key={pos.id}
+                          className={`relative overflow-hidden rounded-3xl bg-[#050B1A]/62 backdrop-blur-md border px-4 py-3.5 space-y-3 transition-colors ${
+                            up
+                              ? 'border-emerald-400/25 shadow-[0_18px_45px_-26px_rgba(16,185,129,0.45)]'
+                              : 'border-rose-400/22 shadow-[0_18px_45px_-26px_rgba(244,63,94,0.35)]'
+                          }`}
+                        >
+                          {up && (
+                            <div className="obsidian-live-beam absolute inset-x-0 top-0 h-[1.5px]" />
+                          )}
+
+                          <div className="flex items-center justify-between gap-2.5">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
+                                <svg
+                                  width={ringSize}
+                                  height={ringSize}
+                                  viewBox={`0 0 ${ringSize} ${ringSize}`}
+                                  className="-rotate-90"
+                                  aria-hidden="true"
+                                >
+                                  <circle
+                                    cx={ringSize / 2}
+                                    cy={ringSize / 2}
+                                    r={radius}
+                                    fill="none"
+                                    stroke="rgba(148, 163, 184, 0.16)"
+                                    strokeWidth={stroke}
+                                  />
+                                  <circle
+                                    cx={ringSize / 2}
+                                    cy={ringSize / 2}
+                                    r={radius}
+                                    fill="none"
+                                    stroke={up ? '#00F5B8' : '#FF2E63'}
+                                    strokeWidth={stroke}
+                                    strokeLinecap="round"
+                                    strokeDasharray={circumference}
+                                    strokeDashoffset={dashOffset}
+                                    className="transition-all duration-500"
+                                  />
+                                </svg>
+                                {tk?.logoUrl ? (
+                                  <img
+                                    src={tk.logoUrl}
+                                    alt={pos.symbol}
+                                    className="absolute w-7 h-7 rounded-full bg-white/10 object-cover"
+                                  />
+                                ) : (
+                                  <Sparkles className="absolute w-4 h-4 text-cyan-300" />
+                                )}
+                              </div>
+
+                              <div className="min-w-0 font-mono-num">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-sm font-bold text-white tracking-tight truncate">
+                                    {pos.symbol.replace('USDT', '')}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center text-[11px] font-semibold ${
+                                      isLong ? 'text-emerald-300' : 'text-rose-300'
+                                    }`}
+                                  >
+                                    {isLong ? (
+                                      <ArrowUpRight className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ArrowDownRight className="w-3.5 h-3.5" />
+                                    )}
+                                    {pos.leverage}x
+                                  </span>
+                                </div>
+                                <div
+                                  dir="ltr"
+                                  className="text-[11px] text-slate-400 truncate text-start"
+                                >
+                                  ${formatPrice(pos.entryPrice)} →{' '}
+                                  <span className="text-slate-200">
+                                    ${formatPrice(livePrice)}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div dir="ltr" className="text-end font-mono-num">
+                                <div
+                                  className={`text-sm font-bold ${
+                                    up ? 'text-emerald-300' : 'text-rose-300'
+                                  }`}
+                                >
+                                  {up ? '+' : '-'}${Math.abs(pnl).toFixed(2)}
+                                </div>
+                                <div
+                                  className={`text-[11px] font-medium ${
+                                    up ? 'text-emerald-300/80' : 'text-rose-300/80'
+                                  }`}
+                                >
+                                  {up ? '+' : ''}
+                                  {roe.toFixed(1)}%
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onClosePosition(pos.id, up ? 'MANUAL_TP' : 'MANUAL_CLOSE')
+                                }
+                                className="min-w-[44px] min-h-[44px] rounded-2xl bg-white/[0.06] hover:bg-emerald-400 hover:text-slate-950 active:scale-95 text-slate-200 border border-white/10 flex items-center justify-center transition-all cursor-pointer"
+                                aria-label={
+                                  lang === 'ar'
+                                    ? `إغلاق صفقة ${pos.symbol}`
+                                    : `Close ${pos.symbol} position`
+                                }
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div
+                              dir="ltr"
+                              className="flex items-center justify-between text-[11px] font-mono-num"
+                            >
+                              <span
+                                className={
+                                  beSecured
+                                    ? 'text-cyan-300 flex items-center gap-1 font-medium'
+                                    : 'text-rose-300/85'
+                                }
+                              >
+                                {beSecured && <ShieldCheck className="w-3.5 h-3.5" />}
+                                {beSecured ? 'BE SL' : 'SL'} ${formatPrice(pos.stopLoss)}
+                              </span>
+                              <span className="text-emerald-300/90">
+                                TP ${formatPrice(pos.takeProfit)}
+                              </span>
+                            </div>
+                            <div className="h-1 w-full bg-white/10 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ${
+                                  up
+                                    ? 'bg-gradient-to-r from-cyan-400 to-emerald-400'
+                                    : 'bg-gradient-to-r from-rose-500 to-amber-400'
+                                }`}
+                                style={{ width: `${clampedProgress}%` }}
+                              />
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          </main>
+
+          {/* Ergonomic Bottom Thumb-Zone Frosted Obsidian Dock (5 Crisp Controls incl. Always-On Screensaver) */}
+          <nav
+            aria-label={lang === 'ar' ? 'تحكم ويدجت أوبسيدن' : 'Obsidian Widget Controls'}
+            className="fixed inset-x-0 bottom-0 z-20 px-3 pb-[max(0.9rem,env(safe-area-inset-bottom))] pt-2 pointer-events-none"
           >
-            <LayoutGrid className="w-4 h-4 text-slate-300" />
-            <span className="truncate">{lang === 'ar' ? 'المنصة' : 'Terminal'}</span>
-          </button>
-        </div>
-      </nav>
+            <div className="w-full max-w-lg mx-auto pointer-events-auto rounded-3xl bg-[#050B18]/85 backdrop-blur-xl border border-cyan-300/20 shadow-[0_16px_45px_-12px_rgba(0,0,0,0.85),0_0_24px_-12px_rgba(56,189,248,0.35)] p-1.5 grid grid-cols-5 gap-1">
+              <button
+                type="button"
+                onClick={() => void enterScreensaverMode()}
+                className="min-h-[48px] px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-emerald-200 bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-400/30 transition-all active:scale-95 cursor-pointer"
+              >
+                <MoonStar className="w-4 h-4 text-emerald-300" />
+                <span className="truncate">
+                  {lang === 'ar' ? 'شاشة توقف' : 'Always-On'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFloatingPiP}
+                className={`min-h-[48px] px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-all active:scale-95 cursor-pointer ${
+                  pipActive
+                    ? 'bg-cyan-400/25 text-cyan-100 border border-cyan-300/45'
+                    : 'text-slate-200 hover:bg-white/[0.06] border border-transparent'
+                }`}
+              >
+                <PictureInPicture2 className="w-4 h-4 text-cyan-300" />
+                <span className="truncate">
+                  {pipActive
+                    ? lang === 'ar'
+                      ? 'إغلاق العائم'
+                      : 'Close PiP'
+                    : lang === 'ar'
+                      ? 'عائم PiP'
+                      : 'PiP HUD'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleAuto}
+                className={`min-h-[48px] px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-all active:scale-95 cursor-pointer ${
+                  botIsRunning
+                    ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/40'
+                    : 'text-slate-200 hover:bg-white/[0.06] border border-transparent'
+                }`}
+              >
+                {botIsRunning ? (
+                  <Pause className="w-4 h-4 text-emerald-300" />
+                ) : (
+                  <Play className="w-4 h-4 text-cyan-300" />
+                )}
+                <span className="truncate">
+                  {botIsRunning
+                    ? lang === 'ar'
+                      ? 'نشط'
+                      : 'Active'
+                    : lang === 'ar'
+                      ? 'تشغيل'
+                      : 'Start'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenFullObsidian}
+                className="min-h-[48px] px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-cyan-100 hover:bg-cyan-500/15 border border-transparent hover:border-cyan-400/30 transition-all active:scale-95 cursor-pointer"
+              >
+                <Orbit className="w-4 h-4 text-cyan-300" />
+                <span className="truncate">{lang === 'ar' ? 'المجرة' : 'Cosmos'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onExitToTerminal}
+                className="min-h-[48px] px-1.5 rounded-2xl flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-slate-200 hover:bg-white/[0.06] border border-transparent transition-all active:scale-95 cursor-pointer"
+              >
+                <LayoutGrid className="w-4 h-4 text-slate-300" />
+                <span className="truncate">{lang === 'ar' ? 'المنصة' : 'Terminal'}</span>
+              </button>
+            </div>
+          </nav>
+        </>
+      )}
     </div>
   );
 }
