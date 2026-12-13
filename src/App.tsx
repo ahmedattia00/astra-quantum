@@ -998,6 +998,40 @@ export default function App() {
     liveEpochStartMs,
   ]);
 
+  // Keep 24/7 Server Autopilot synchronized whenever user adjusts pace, margin, leverage, or conviction while active
+  useEffect(() => {
+    if (!serverAutopilot?.config.enabled) return;
+    const cfg = serverAutopilot.config;
+    const changed =
+      cfg.pace !== harvestPace ||
+      Math.abs(cfg.marginUsd - orderMarginUsd) > 0.05 ||
+      cfg.maxLeverageCap !== vaultConfig.maxLeverageCap ||
+      cfg.allowShorts !== vaultConfig.allowShorts ||
+      cfg.minConviction !== vaultConfig.minConviction ||
+      cfg.makerFirst !== makerFirstEntry;
+    if (!changed) return;
+    const timer = window.setTimeout(() => {
+      void updateServerAutopilot({
+        pace: harvestPace,
+        marginUsd: orderMarginUsd,
+        maxLeverageCap: vaultConfig.maxLeverageCap,
+        allowShorts: vaultConfig.allowShorts,
+        minConviction: vaultConfig.minConviction,
+        makerFirst: makerFirstEntry,
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    serverAutopilot,
+    harvestPace,
+    orderMarginUsd,
+    vaultConfig.maxLeverageCap,
+    vaultConfig.allowShorts,
+    vaultConfig.minConviction,
+    makerFirstEntry,
+    updateServerAutopilot,
+  ]);
+
   const handleToggleMakerFirst = useCallback(() => {
     setMakerFirstEntry((prev) => {
       const next = !prev;
@@ -2485,18 +2519,41 @@ export default function App() {
   }
 
   const toggleAutoEngine = () => {
-    if (!vaultConfig.autoEnabled && circuitMetrics.trippedReason) {
+    const currentlyRunning =
+      executionTarget === 'BINANCE' && binanceStatus?.connected
+        ? Boolean(serverAutopilot?.config.enabled) || vaultConfig.autoEnabled
+        : vaultConfig.autoEnabled;
+    const next = !currentlyRunning;
+    if (next && circuitMetrics.trippedReason) {
       setActionFeedback(circuitMetrics.trippedReason);
       return;
     }
+
+    // In Real Binance mode, seamlessly drive the 24/7 Cloud Server Autopilot so trades continue even when phone/browser is closed!
+    if (executionTarget === 'BINANCE' && binanceStatus?.connected) {
+      void updateServerAutopilot({
+        enabled: next,
+        pace: harvestPace,
+        marginUsd: orderMarginUsd,
+        maxLeverageCap: vaultConfig.maxLeverageCap,
+        allowShorts: vaultConfig.allowShorts,
+        minConviction: vaultConfig.minConviction,
+        makerFirst: makerFirstEntry,
+        liveEpochStartMs,
+      });
+    }
+
     setVaultConfig((prev) => {
-      const next = !prev.autoEnabled;
       if (next) {
         lastAutoEntryRef.current = 0; // Trigger immediate scan upon activation
         pushEvent(
           'SCAN',
-          `تم تفعيل المحرك المؤتمت (${executionTarget === 'BINANCE' ? 'حقيقي باينانس + حماية TP/SL' : 'افتراضي حي'}) — جارٍ فحص الشموع الحية`,
-          `Auto Engine started (${executionTarget === 'BINANCE' ? 'REAL Binance + Server Brackets' : 'Virtual Live'}) — candle-verified scan active`
+          executionTarget === 'BINANCE' && binanceStatus?.connected
+            ? 'تم تشغيل القناص السحابي 24/7 على السيرفر — يمسح 45 عملة نشطة ويفتح الصفقات تلقائياً حتى عند إغلاق المتصفح'
+            : 'تم تفعيل المحرك المؤتمت (محاكاة افتراضية حية) — جارٍ فحص الشموع الحية',
+          executionTarget === 'BINANCE' && binanceStatus?.connected
+            ? '24/7 Cloud Server Autopilot ENABLED — scanning 45 hot pairs even when browser is closed'
+            : 'Auto Engine started (Virtual Live) — candle-verified scan active'
         );
       } else {
         pushEvent(
@@ -2699,17 +2756,25 @@ export default function App() {
             onOpenObsidianWidget={() => setObsidianWidgetOpen(true)}
           />
 
-          <button
-            type="button"
-            onClick={toggleAutoEngine}
-            className={`min-h-[36px] px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              vaultConfig.autoEnabled
-                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                : 'bg-white text-slate-950 hover:bg-slate-200'
-            }`}
-          >
-            {vaultConfig.autoEnabled ? t.ctaStopAuto : t.ctaStartAuto}
-          </button>
+          {(() => {
+            const autoActive =
+              executionTarget === 'BINANCE' && binanceStatus?.connected
+                ? Boolean(serverAutopilot?.config.enabled) || vaultConfig.autoEnabled
+                : vaultConfig.autoEnabled;
+            return (
+              <button
+                type="button"
+                onClick={toggleAutoEngine}
+                className={`min-h-[36px] px-3 sm:px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  autoActive
+                    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    : 'bg-white text-slate-950 hover:bg-slate-200'
+                }`}
+              >
+                {autoActive ? t.ctaStopAuto : t.ctaStartAuto}
+              </button>
+            );
+          })()}
         </div>
       </header>
 

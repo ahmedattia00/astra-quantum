@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
@@ -7,8 +9,10 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { Candle, HarvestPace, ServerAutopilotConfig, ServerAutopilotLogItem } from './src/types/market.ts';
 import {
+  analyzeQuantSignal,
   detectBreakoutImpulse,
   evaluateSniperAPlusSetup,
+  resolveHarmonicDTarget,
   selectAdaptiveTradeProfile,
 } from './src/lib/quantEngine.ts';
 import {
@@ -3902,17 +3906,95 @@ async function executeFuturesEntryWithMakerFirst(
 }
 
 // ===== 24/7 SERVER-SIDE AUTONOMOUS QUANT SCANNER & SELF-LEARNING ENGINE =====
+const AUTOPILOT_STATE_FILE = path.join(os.tmpdir(), 'astral-quant-autopilot-v1.json');
+const STABLE_OR_EXCLUDED_BASES = new Set([
+  'USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'USDE', 'EUR', 'EURI', 'AEUR', 'USTC', 'WBTC', 'PAXG',
+]);
+
 const autopilotConfig: ServerAutopilotConfig = {
-  enabled: false, // STRICT SAFETY DEFAULT: Never auto-trades until user explicitly toggles ON
+  enabled: false,
   pace: 'AUTO',
   marginUsd: 10,
   maxLeverageCap: 15,
   maxOpenPositions: 3,
   makerFirst: true,
   allowShorts: true,
-  minConviction: 64,
+  minConviction: 58,
   liveEpochStartMs: 0,
 };
+
+function saveAutopilotConfigToDisk(): void {
+  try {
+    fs.writeFileSync(
+      AUTOPILOT_STATE_FILE,
+      JSON.stringify({ ...autopilotConfig, savedAt: Date.now() }),
+      'utf8'
+    );
+  } catch {
+    // ignore read-only filesystem errors
+  }
+}
+
+function hydrateAutopilotConfigOnBoot(): void {
+  const allowedPaces = new Set<HarvestPace>(['AUTO', 'SNIPER_15X', 'SCALP', 'SWING']);
+  let restoredExplicitEnabled = false;
+
+  try {
+    if (fs.existsSync(AUTOPILOT_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(AUTOPILOT_STATE_FILE, 'utf8')) as Partial<ServerAutopilotConfig>;
+      if (typeof parsed.enabled === 'boolean') {
+        autopilotConfig.enabled = parsed.enabled;
+        restoredExplicitEnabled = true;
+      }
+      if (typeof parsed.pace === 'string' && allowedPaces.has(parsed.pace as HarvestPace)) {
+        autopilotConfig.pace = parsed.pace as HarvestPace;
+      }
+      if (typeof parsed.marginUsd === 'number' && Number.isFinite(parsed.marginUsd)) {
+        autopilotConfig.marginUsd = Number(Math.max(2, Math.min(5000, parsed.marginUsd)).toFixed(2));
+      }
+      if (typeof parsed.maxLeverageCap === 'number' && Number.isFinite(parsed.maxLeverageCap)) {
+        autopilotConfig.maxLeverageCap = Math.max(1, Math.min(25, Math.round(parsed.maxLeverageCap)));
+      }
+      if (typeof parsed.maxOpenPositions === 'number' && Number.isFinite(parsed.maxOpenPositions)) {
+        autopilotConfig.maxOpenPositions = Math.max(1, Math.min(5, Math.round(parsed.maxOpenPositions)));
+      }
+      if (typeof parsed.makerFirst === 'boolean') autopilotConfig.makerFirst = parsed.makerFirst;
+      if (typeof parsed.allowShorts === 'boolean') autopilotConfig.allowShorts = parsed.allowShorts;
+      if (typeof parsed.minConviction === 'number' && Number.isFinite(parsed.minConviction)) {
+        autopilotConfig.minConviction = Math.max(48, Math.min(85, Math.round(parsed.minConviction)));
+      }
+      if (typeof parsed.liveEpochStartMs === 'number' && Number.isFinite(parsed.liveEpochStartMs)) {
+        autopilotConfig.liveEpochStartMs = Math.max(0, Math.floor(parsed.liveEpochStartMs));
+      }
+    }
+  } catch {
+    // ignore corrupt temp state
+  }
+
+  // Optional Render Environment overrides for hands-free 24/7 cloud trading after every deploy/restart
+  const envPace = (process.env.AUTOPILOT_PACE ?? '').trim().toUpperCase();
+  if (allowedPaces.has(envPace as HarvestPace)) {
+    autopilotConfig.pace = envPace as HarvestPace;
+  }
+  const envMargin = Number(process.env.AUTOPILOT_MARGIN_USD);
+  if (Number.isFinite(envMargin) && envMargin >= 2) {
+    autopilotConfig.marginUsd = Number(Math.min(5000, envMargin).toFixed(2));
+  }
+  const envLev = Number(process.env.AUTOPILOT_MAX_LEVERAGE);
+  if (Number.isFinite(envLev) && envLev >= 1) {
+    autopilotConfig.maxLeverageCap = Math.min(25, Math.round(envLev));
+  }
+  const envMaxPos = Number(process.env.AUTOPILOT_MAX_POSITIONS);
+  if (Number.isFinite(envMaxPos) && envMaxPos >= 1) {
+    autopilotConfig.maxOpenPositions = Math.min(5, Math.round(envMaxPos));
+  }
+
+  const autoStartEnv = (process.env.AUTOPILOT_AUTOSTART ?? '').trim().toLowerCase();
+  const cfg = getBinanceConfig();
+  if (!restoredExplicitEnabled && autoStartEnv === 'true' && cfg.configured) {
+    autopilotConfig.enabled = true;
+  }
+}
 
 const autopilotRuntime = {
   running: false,
@@ -3983,6 +4065,73 @@ async function fetchServerOrderbookImbalance(symbol: string): Promise<number> {
   }
 }
 
+// Dynamic Top-45 Hottest High-Liquidity Futures Movers Pool (matches browser scanner reach on server 24/7!)
+let hotFuturesPoolCache: { expiresAt: number; symbols: string[] } = {
+  expiresAt: 0,
+  symbols: [...DEFAULT_WATCHLIST],
+};
+
+async function fetchServerHotFuturesPool(futuresBase: string): Promise<string[]> {
+  const now = Date.now();
+  if (hotFuturesPoolCache.expiresAt > now && hotFuturesPoolCache.symbols.length >= 16) {
+    return hotFuturesPoolCache.symbols;
+  }
+  try {
+    const [infoRes, tickersRaw] = await Promise.all([
+      getFuturesExchangeInfo(futuresBase).catch(() => ({ symbols: [] })),
+      fetchJsonWithTimeout(`${futuresBase}/fapi/v1/ticker/24hr`, 6500)
+        .catch(() => fetchBinanceSpot('/api/v3/ticker/24hr'))
+        .catch(() => []),
+    ]);
+
+    const tradableFutures = new Set<string>(
+      (infoRes.symbols ?? [])
+        .filter((s) => s.status === 'TRADING' && s.symbol.endsWith('USDT'))
+        .map((s) => s.symbol)
+    );
+
+    const ranked: Array<{ symbol: string; heatScore: number }> = [];
+    if (Array.isArray(tickersRaw)) {
+      for (const row of tickersRaw as Array<Record<string, unknown>>) {
+        const sym = String(row.symbol ?? '');
+        if (!SYMBOL_REGEX.test(sym)) continue;
+        if (tradableFutures.size > 0 && !tradableFutures.has(sym)) continue;
+        const base = sym.replace(/USDT$/, '');
+        if (STABLE_OR_EXCLUDED_BASES.has(base)) continue;
+        const quoteVol = Number(row.quoteVolume ?? 0);
+        const pct = Math.abs(Number(row.priceChangePercent ?? 0));
+        if (!Number.isFinite(quoteVol) || quoteVol < 12_000_000) continue;
+        // Favor active high-liquidity movers (momentum + log volume)
+        const heatScore = pct * 2.2 + Math.log10(Math.max(1, quoteVol)) * 1.4;
+        ranked.push({ symbol: sym, heatScore });
+      }
+    }
+
+    ranked.sort((a, b) => b.heatScore - a.heatScore);
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const item of ranked.slice(0, 35)) {
+      if (!seen.has(item.symbol)) {
+        seen.add(item.symbol);
+        merged.push(item.symbol);
+      }
+    }
+    for (const core of DEFAULT_WATCHLIST) {
+      if (!seen.has(core) && (tradableFutures.size === 0 || tradableFutures.has(core))) {
+        seen.add(core);
+        merged.push(core);
+      }
+    }
+    if (merged.length >= 12) {
+      hotFuturesPoolCache = { expiresAt: now + 45_000, symbols: merged.slice(0, 45) };
+      return hotFuturesPoolCache.symbols;
+    }
+  } catch {
+    // fallback cleanly to DEFAULT_WATCHLIST
+  }
+  return DEFAULT_WATCHLIST;
+}
+
 async function runServerAutopilotCycle(): Promise<void> {
   const cfg = getBinanceConfig();
   if (!autopilotConfig.enabled || !cfg.configured || autopilotRuntime.running || Date.now() < fapiBackoffUntil) {
@@ -3992,19 +4141,20 @@ async function runServerAutopilotCycle(): Promise<void> {
 
   try {
     const now = Date.now();
-    // 1. Sync live Binance Futures balance, open positions, and closed income history for Self-Learning
-    const [accRes, perfRes, btc5m] = await Promise.all([
+    // 1. Sync live Binance Futures balance, open positions, hot movers pool, and closed income history for Self-Learning
+    const [accRes, perfRes, btc5m, hotPool] = await Promise.all([
       getFuturesAccountSnapshot(cfg, false),
       getBinanceRealPerformance(cfg, false),
       fetchServerKlines('BTCUSDT', '5m', 45),
+      fetchServerHotFuturesPool(cfg.futuresBase),
     ]);
 
     if (btc5m.length >= 25) {
       const btcImp = detectBreakoutImpulse(btc5m);
       autopilotRuntime.btcRegime =
-        btcImp.side === 'LONG' && btcImp.strength >= 60
+        btcImp.side === 'LONG' && btcImp.strength >= 58
           ? 'BULL_PUMP'
-          : btcImp.side === 'SHORT' && btcImp.strength >= 60
+          : btcImp.side === 'SHORT' && btcImp.strength >= 58
             ? 'BEAR_DUMP'
             : 'NEUTRAL';
     }
@@ -4017,36 +4167,36 @@ async function runServerAutopilotCycle(): Promise<void> {
       (accRes.snapshot?.totalWalletBalance ?? 0) + (accRes.snapshot?.totalUnrealizedProfit ?? 0)
     );
     const usedMarginUsd = accRes.snapshot?.totalPositionInitialMargin ?? 0;
-    // Account-Wide 60% Exposure Shield: keep >=40% free margin buffer when multiple positions are open!
-    const maxExposureUsd = totalEquityUsd * 0.6;
+    // Account-Wide 65% Exposure Shield: keep >=35% free margin buffer when multiple positions are open
+    const maxExposureUsd = totalEquityUsd * 0.65;
     const remainingExposureUsd = Math.max(0, maxExposureUsd - usedMarginUsd);
 
     autopilotRuntime.lastScanAt = now;
     autopilotRuntime.scansCount += 1;
 
     if (openPositions.length >= autopilotConfig.maxOpenPositions) {
-      autopilotRuntime.lastDecisionAr = `الحد الأقصى للصفقات المفتوحة ممتلئ (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — الحارس يتابع الحماية`;
-      autopilotRuntime.lastDecisionEn = `Max open positions reached (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — Guardian monitoring`;
+      autopilotRuntime.lastDecisionAr = `الحد الأقصى للصفقات المفتوحة ممتلئ (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — الحارس يتابع الحماية 24/7`;
+      autopilotRuntime.lastDecisionEn = `Max open positions reached (${openPositions.length}/${autopilotConfig.maxOpenPositions}) — Guardian monitoring 24/7`;
       return;
     }
 
     if (openPositions.length >= 1 && remainingExposureUsd < 2) {
-      autopilotRuntime.lastDecisionAr = `درع الهامش 60% نشط: تم استغلال $${usedMarginUsd.toFixed(2)} من $${totalEquityUsd.toFixed(2)} — انتظار إغلاق أو تأمين صفقة`;
-      autopilotRuntime.lastDecisionEn = `60% Margin Shield active ($${usedMarginUsd.toFixed(2)}/$${totalEquityUsd.toFixed(2)} used) — preserving buffer`;
+      autopilotRuntime.lastDecisionAr = `درع الهامش 65% نشط: تم استغلال $${usedMarginUsd.toFixed(2)} من $${totalEquityUsd.toFixed(2)} — انتظار إغلاق أو تأمين صفقة`;
+      autopilotRuntime.lastDecisionEn = `65% Margin Shield active ($${usedMarginUsd.toFixed(2)}/$${totalEquityUsd.toFixed(2)} used) — preserving buffer`;
       return;
     }
 
-    if (availUsd < 2.5) {
+    if (availUsd < 2.2) {
       autopilotRuntime.lastDecisionAr = `الرصيد المتاح ($${availUsd.toFixed(2)}) أقل من الحد الأدنى للتنفيذ`;
       autopilotRuntime.lastDecisionEn = `Available USDT ($${availUsd.toFixed(2)}) below minimum`;
       return;
     }
 
     const openSet = new Set(openPositions.map((p: { symbol?: string }) => String(p.symbol ?? '')));
-    // Rotate cleanly through 4 watchlist coins per 28s cycle (ultra-low API weight!)
-    const eligiblePool = DEFAULT_WATCHLIST.filter((sym) => {
+    // Rotate cleanly through 6 hottest Futures movers per 16s cycle (full market coverage, zero private API spam!)
+    const eligiblePool = hotPool.filter((sym) => {
       if (openSet.has(sym)) return false;
-      if (availUsd < 25 && sym === 'BTCUSDT') return false;
+      if (availUsd < 20 && sym === 'BTCUSDT') return false;
       const cd = autopilotRuntime.symbolCooldowns.get(sym) ?? 0;
       if (now < cd) return false;
       const learnAdj = evaluateLearnedAdjustment(learning, sym, autopilotConfig.pace);
@@ -4055,12 +4205,12 @@ async function runServerAutopilotCycle(): Promise<void> {
 
     if (eligiblePool.length === 0) {
       autopilotRuntime.lastDecisionAr = 'جميع العملات في تهدئة مؤقتة أو مفتوحة حالياً';
-      autopilotRuntime.lastDecisionEn = 'All watchlist pairs open or cooling down';
+      autopilotRuntime.lastDecisionEn = 'All active pairs open or cooling down';
       return;
     }
 
     const batch: string[] = [];
-    for (let i = 0; i < Math.min(4, eligiblePool.length); i++) {
+    for (let i = 0; i < Math.min(6, eligiblePool.length); i++) {
       batch.push(eligiblePool[(autopilotRuntime.scanCursor + i) % eligiblePool.length]);
     }
     autopilotRuntime.scanCursor = (autopilotRuntime.scanCursor + batch.length) % Math.max(1, eligiblePool.length);
@@ -4078,9 +4228,22 @@ async function runServerAutopilotCycle(): Promise<void> {
       if (c5.length < 35 || c15.length < 35 || c1h.length < 35) continue;
 
       const learnAdj = evaluateLearnedAdjustment(learning, sym, autopilotConfig.pace);
-      const effectiveMinConv = Math.max(50, Math.min(82, autopilotConfig.minConviction - learnAdj.scoreDelta));
+      const effectiveMinConv = Math.max(50, Math.min(80, autopilotConfig.minConviction - learnAdj.scoreDelta));
 
-      const decision =
+      let decision: {
+        approved: boolean;
+        chosenMode: 'SNIPER_15X' | 'SWING' | 'SCALP' | 'NONE';
+        grade: 'A++' | 'A+' | 'A' | 'B+' | 'B' | 'REJECT';
+        score: number;
+        side: 'LONG' | 'SHORT';
+        leverage: number;
+        entryPrice: number;
+        stopLoss: number;
+        takeProfit: number;
+        reasonAr: string;
+        reasonEn: string;
+        strategyTag: string;
+      } =
         autopilotConfig.pace === 'SNIPER_15X'
           ? (() => {
               const sn = evaluateSniperAPlusSetup({
@@ -4106,30 +4269,112 @@ async function runServerAutopilotCycle(): Promise<void> {
                 takeProfit: sn.finalTpPrice,
                 reasonAr: sn.reasonAr,
                 reasonEn: sn.reasonEn,
+                strategyTag: 'SNIPER_15X',
               };
             })()
-          : selectAdaptiveTradeProfile({
-              symbol: sym,
-              candles5m: c5,
-              candles15m: c15,
-              candles1h: c1h,
-              orderBookImbalance: obImb,
-              mode: 'FUTURES',
-              maxLeverageCap: autopilotConfig.maxLeverageCap,
-              minConviction: effectiveMinConv,
-              allowShorts: autopilotConfig.allowShorts,
-              btcRegime: autopilotRuntime.btcRegime,
-            });
+          : (() => {
+              const ad = selectAdaptiveTradeProfile({
+                symbol: sym,
+                candles5m: c5,
+                candles15m: c15,
+                candles1h: c1h,
+                orderBookImbalance: obImb,
+                mode: 'FUTURES',
+                maxLeverageCap: autopilotConfig.maxLeverageCap,
+                minConviction: effectiveMinConv,
+                allowShorts: autopilotConfig.allowShorts,
+                btcRegime: autopilotRuntime.btcRegime,
+              });
+              return {
+                approved: ad.approved,
+                chosenMode: ad.chosenMode,
+                grade: ad.grade,
+                score: ad.score,
+                side: ad.side,
+                leverage: ad.leverage,
+                entryPrice: ad.entryPrice,
+                stopLoss: ad.stopLoss,
+                takeProfit: ad.takeProfit,
+                reasonAr: ad.reasonAr,
+                reasonEn: ad.reasonEn,
+                strategyTag: 'ADAPTIVE_QUANT',
+              };
+            })();
+
+      // Full Browser-Parity Power: Breakout Impulse Hunter (captures sudden high-velocity breakouts even between slow setups!)
+      if (!decision.approved && autopilotConfig.pace !== 'SNIPER_15X') {
+        const coinImpulse = detectBreakoutImpulse(c5);
+        if (
+          coinImpulse.side &&
+          coinImpulse.strength >= 64 &&
+          (coinImpulse.side === 'LONG' || autopilotConfig.allowShorts)
+        ) {
+          const candAnalysis = analyzeQuantSignal(c5, sym, '5m', obImb, 0, 'FUTURES');
+          const dirAligned =
+            (coinImpulse.side === 'LONG' && candAnalysis.direction !== 'STRONG_SHORT') ||
+            (coinImpulse.side === 'SHORT' && candAnalysis.direction !== 'STRONG_LONG');
+          if (dirAligned && candAnalysis.conviction >= Math.max(50, effectiveMinConv - 5)) {
+            const entryPrice = candAnalysis.entryPrice;
+            const atrPct = Math.max(0.35, Math.min(2.2, candAnalysis.indicators.atrPct || 0.75));
+            const slDist = entryPrice * (atrPct * 1.35) / 100;
+            const tpDist = entryPrice * (atrPct * 2.65) / 100;
+            const impSl = coinImpulse.side === 'LONG' ? entryPrice - slDist : entryPrice + slDist;
+            const impTp = coinImpulse.side === 'LONG' ? entryPrice + tpDist : entryPrice - tpDist;
+            const impLev = Math.max(
+              5,
+              Math.min(
+                autopilotConfig.maxLeverageCap,
+                coinImpulse.strength >= 78 ? 12 : coinImpulse.strength >= 70 ? 10 : 8
+              )
+            );
+            decision = {
+              approved: true,
+              chosenMode: 'SCALP',
+              grade: coinImpulse.strength >= 78 ? 'A+' : 'A',
+              score: Math.max(candAnalysis.conviction, coinImpulse.strength),
+              side: coinImpulse.side,
+              leverage: impLev,
+              entryPrice,
+              stopLoss: impSl,
+              takeProfit: impTp,
+              reasonAr: `اختراق زخم فوري (${coinImpulse.strength}%)`,
+              reasonEn: `Live Breakout Impulse (${coinImpulse.strength}%)`,
+              strategyTag: 'IMPULSE_HUNTER',
+            };
+          }
+        }
+      }
 
       if (!decision.approved) {
-        autopilotRuntime.symbolCooldowns.set(sym, now + 120_000);
+        autopilotRuntime.symbolCooldowns.set(sym, now + 45_000);
         lastRejectAr = `${sym.replace('USDT', '')}: ${decision.reasonAr}`;
         lastRejectEn = `${sym.replace('USDT', '')}: ${decision.reasonEn}`;
         continue;
       }
 
+      // Apply Harmonic D Target lock when a higher-timeframe harmonic target is detected
+      let finalTpPrice = decision.takeProfit;
+      try {
+        const a15 = analyzeQuantSignal(c15, sym, '15m', obImb, 0, 'FUTURES');
+        const h15 = resolveHarmonicDTarget({
+          side: decision.side,
+          entryPrice: decision.entryPrice,
+          stopLoss: decision.stopLoss,
+          fallbackTp: decision.takeProfit,
+          harmonic: a15.patterns.harmonic,
+          interval: '15m',
+          mode: 'FUTURES',
+          atrPct: a15.indicators.atrPct,
+        });
+        if (h15.usedHarmonicD) {
+          finalTpPrice = h15.takeProfit;
+        }
+      } catch {
+        // fallback safely to decision.takeProfit
+      }
+
       // Apply Self-Learning Calibration (SL multiplier + Leverage multiplier + Dynamic Grade/Streak Sizing!)
-      const calibratedLev = Math.max(
+      let calibratedLev = Math.max(
         3,
         Math.min(
           autopilotConfig.maxLeverageCap,
@@ -4145,8 +4390,8 @@ async function runServerAutopilotCycle(): Promise<void> {
 
       const exposureCap =
         openPositions.length === 0
-          ? Math.max(2, Number(Math.min(availUsd * 0.65, totalEquityUsd * 0.6).toFixed(2)))
-          : Math.max(2, Number(Math.min(availUsd * 0.78, remainingExposureUsd).toFixed(2)));
+          ? Math.max(2, Number(Math.min(availUsd * 0.72, totalEquityUsd * 0.65).toFixed(2)))
+          : Math.max(2, Number(Math.min(availUsd * 0.8, remainingExposureUsd).toFixed(2)));
       const sizing = computeDynamicTradeMargin({
         baseMarginUsd: autopilotConfig.marginUsd,
         maxSafeMarginUsd: exposureCap,
@@ -4178,14 +4423,33 @@ async function runServerAutopilotCycle(): Promise<void> {
         ? stepSizeStr.split('.')[1].replace(/0+$/, '').length
         : 0;
 
-      const intendedNotional = sizing.marginUsd * calibratedLev;
-      if (intendedNotional < minNotional * 1.04) {
-        autopilotRuntime.symbolCooldowns.set(sym, now + 180_000);
-        continue;
+      // Smart MinNotional Auto-Fit: cleanly nudge leverage/margin within user caps to meet Binance MIN_NOTIONAL
+      let finalMarginUsd = sizing.marginUsd;
+      const requiredNotional = minNotional * 1.06;
+      if (finalMarginUsd * calibratedLev < requiredNotional) {
+        const levNeeded = Math.ceil(requiredNotional / Math.max(1, finalMarginUsd));
+        if (levNeeded <= autopilotConfig.maxLeverageCap) {
+          calibratedLev = Math.max(calibratedLev, levNeeded);
+        } else {
+          const marginNeeded = Number((requiredNotional / Math.max(1, autopilotConfig.maxLeverageCap)).toFixed(2));
+          if (marginNeeded <= exposureCap && marginNeeded <= availUsd * 0.82) {
+            calibratedLev = autopilotConfig.maxLeverageCap;
+            finalMarginUsd = marginNeeded;
+          } else {
+            autopilotRuntime.symbolCooldowns.set(sym, now + 120_000);
+            lastRejectAr = `${sym.replace('USDT', '')}: الحد الأدنى على باينانس ($${minNotional.toFixed(1)}) أعلى من الهامش المتاح`;
+            lastRejectEn = `${sym.replace('USDT', '')}: Binance min notional ($${minNotional.toFixed(1)}) exceeds available margin`;
+            continue;
+          }
+        }
       }
 
+      const intendedNotional = finalMarginUsd * calibratedLev;
       const roundedQty = Math.floor(intendedNotional / markPrice / stepSize) * stepSize;
-      if (roundedQty < minQty) continue;
+      if (roundedQty < minQty) {
+        autopilotRuntime.symbolCooldowns.set(sym, now + 120_000);
+        continue;
+      }
 
       const formattedQty = roundedQty.toFixed(qtyDecimals);
       const binanceSide: 'BUY' | 'SELL' = decision.side === 'LONG' ? 'BUY' : 'SELL';
@@ -4224,7 +4488,7 @@ async function runServerAutopilotCycle(): Promise<void> {
 
       // Attach server-side SL & TP brackets immediately
       const slStr = roundToStep(calibratedSl, tickSizeStr);
-      const tpStr = roundToStep(decision.takeProfit, tickSizeStr);
+      const tpStr = roundToStep(finalTpPrice, tickSizeStr);
       await Promise.all([
         placeBinanceConditionalBracket(cfg, {
           symbol: sym,
@@ -4244,7 +4508,7 @@ async function runServerAutopilotCycle(): Promise<void> {
         }).catch(() => undefined),
       ]);
 
-      autopilotRuntime.symbolCooldowns.set(sym, now + 300_000);
+      autopilotRuntime.symbolCooldowns.set(sym, now + 240_000);
       const fillTagAr =
         fill.executionStyle === 'MAKER_LIMIT'
           ? `دخول Maker (-60% عمولة)`
@@ -4252,8 +4516,8 @@ async function runServerAutopilotCycle(): Promise<void> {
       const fillTagEn =
         fill.executionStyle === 'MAKER_LIMIT' ? `Maker Fill (-60% fee)` : `Market Fill`;
 
-      autopilotRuntime.lastDecisionAr = `سيرفر 24/7 نفّذ ${decision.side} ${sym} (${calibratedLev}x · $${sizing.marginUsd}) · ${fillTagAr} · ${sizing.reasonAr}`;
-      autopilotRuntime.lastDecisionEn = `24/7 Server executed ${decision.side} ${sym} (${calibratedLev}x · $${sizing.marginUsd}) · ${fillTagEn} · ${sizing.reasonEn}`;
+      autopilotRuntime.lastDecisionAr = `سيرفر 24/7 نفّذ ${decision.side} ${sym} (${calibratedLev}x · $${finalMarginUsd}) · ${fillTagAr} · ${decision.reasonAr}`;
+      autopilotRuntime.lastDecisionEn = `24/7 Server executed ${decision.side} ${sym} (${calibratedLev}x · $${finalMarginUsd}) · ${fillTagEn} · ${decision.reasonEn}`;
       pushAutopilotLog(
         fill.executionStyle === 'MAKER_LIMIT' ? 'MAKER' : 'OPEN',
         autopilotRuntime.lastDecisionAr,
@@ -4262,8 +4526,8 @@ async function runServerAutopilotCycle(): Promise<void> {
       return;
     }
 
-    autopilotRuntime.lastDecisionAr = `مسح سيرفري 24/7 لـ ${batch.map((s) => s.replace('USDT', '')).join(' · ')} — بانتظار فرصة مؤكدة (${lastRejectAr})`;
-    autopilotRuntime.lastDecisionEn = `24/7 Server scan (${batch.map((s) => s.replace('USDT', '')).join(' · ')}) — waiting (${lastRejectEn})`;
+    autopilotRuntime.lastDecisionAr = `مسح سيرفري 24/7 (${batch.map((s) => s.replace('USDT', '')).join(' · ')}) من أصل ${hotPool.length} عملة نشطة — بانتظار إشارة مؤكدة (${lastRejectAr})`;
+    autopilotRuntime.lastDecisionEn = `24/7 Server scan (${batch.map((s) => s.replace('USDT', '')).join(' · ')}) of ${hotPool.length} hot pairs — waiting (${lastRejectEn})`;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Server autopilot cycle warning';
     pushAutopilotLog('WARN', `تنبيه السيرفر: ${msg}`, `Server warning: ${msg}`);
@@ -4370,20 +4634,24 @@ app.post('/api/autopilot/config', tradeRateLimitMiddleware, async (req: Request,
     }
   }
 
-  pushAutopilotLog(
-    'LEARN',
-    autopilotConfig.enabled
-      ? `تم تفعيل التداول السيرفري 24/7 (${autopilotConfig.pace} · ${autopilotConfig.makerFirst ? 'Maker -60% عمولة' : 'Market'})`
-      : 'تم إيقاف التداول السيرفري 24/7 مؤقتاً',
-    autopilotConfig.enabled
-      ? `24/7 Server Autopilot ENABLED (${autopilotConfig.pace} · ${autopilotConfig.makerFirst ? 'Maker-First' : 'Market'})`
-      : '24/7 Server Autopilot PAUSED'
-  );
+  saveAutopilotConfigToDisk();
+
+  if (typeof body.enabled === 'boolean') {
+    pushAutopilotLog(
+      'LEARN',
+      autopilotConfig.enabled
+        ? `تم تفعيل التداول السيرفري 24/7 (${autopilotConfig.pace} · هامش $${autopilotConfig.marginUsd} · رافعة حتى ${autopilotConfig.maxLeverageCap}x · ${autopilotConfig.makerFirst ? 'Maker -60% عمولة' : 'Market'})`
+        : 'تم إيقاف التداول السيرفري 24/7 مؤقتاً',
+      autopilotConfig.enabled
+        ? `24/7 Server Autopilot ENABLED (${autopilotConfig.pace} · $${autopilotConfig.marginUsd} · up to ${autopilotConfig.maxLeverageCap}x · ${autopilotConfig.makerFirst ? 'Maker-First' : 'Market'})`
+        : '24/7 Server Autopilot PAUSED'
+    );
+  }
 
   if (autopilotConfig.enabled) {
     setTimeout(() => {
       void runServerAutopilotCycle();
-    }, 1500);
+    }, 1200);
   }
 
   const state = await buildAutopilotStatePayload();
@@ -4443,7 +4711,7 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -4453,7 +4721,10 @@ async function startServer() {
   let autopilotTimer: NodeJS.Timeout | null = null;
   let keepAliveTimer: NodeJS.Timeout | null = null;
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Astral Quant server running on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'})`);
+    hydrateAutopilotConfigOnBoot();
+    console.log(
+      `Astral Quant server running on http://0.0.0.0:${PORT} (${process.env.NODE_ENV || 'development'}) · 24/7 Autopilot: ${autopilotConfig.enabled ? 'ACTIVE' : 'STANDBY'}`
+    );
     // Boot 24/7 Server-Side Binance Futures Auto-Protection Guardian (ultra-low-weight 30s cycle, respects rate-limit backoff)
     setTimeout(() => {
       void runBinancePositionGuardian();
@@ -4461,11 +4732,21 @@ async function startServer() {
     guardianTimer = setInterval(() => {
       void runBinancePositionGuardian();
     }, 30_000);
-    // Boot 24/7 Server-Side Autonomous Scanner loop (strictly idle until user explicitly enables Autopilot)
+    // Boot 24/7 Server-Side Autonomous High-Power Scanner loop (scans 6 hot Futures movers every 16s!)
+    if (autopilotConfig.enabled) {
+      pushAutopilotLog(
+        'LEARN',
+        `إقلاع سحابي تلقائي 24/7 (${autopilotConfig.pace} · مسح 45 عملة نشطة كل 16 ثانية)`,
+        `24/7 Cloud Auto-Start active (${autopilotConfig.pace} · scanning 45 hot pairs every 16s)`
+      );
+      setTimeout(() => {
+        void runServerAutopilotCycle();
+      }, 6000);
+    }
     autopilotTimer = setInterval(() => {
       void runServerAutopilotCycle();
-    }, 28_000);
-    // Gentle 12-minute production healthz keepalive when hosted on Render so background 24/7 guardian stays responsive
+    }, 16_000);
+    // 8-minute production healthz keepalive when hosted on Render so background 24/7 autopilot stays warm
     const publicBase = (process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
     if (process.env.NODE_ENV === 'production' && /^https?:\/\//i.test(publicBase)) {
       keepAliveTimer = setInterval(() => {
@@ -4474,7 +4755,7 @@ async function startServer() {
         fetch(`${publicBase}/healthz`, { signal: controller.signal })
           .catch(() => {})
           .finally(() => clearTimeout(t));
-      }, 12 * 60_000);
+      }, 8 * 60_000);
     }
   });
 
